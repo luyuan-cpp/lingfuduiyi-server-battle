@@ -1,0 +1,119 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/protocol"
+	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/sim"
+	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/ws"
+)
+
+func TestWSAuthReconnectAndSignedSettlementCallback(t *testing.T) {
+	secret := "battle-test-secret-0123456789abcd"
+	var settled atomic.Int32
+	cbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		if !verifySig(secret, buf.Bytes(), r.Header.Get("X-LF-Signature")) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		settled.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cbSrv.Close()
+
+	bSrv := New(Config{SharedSecret: secret})
+	defer bSrv.Close()
+	ts := httptest.NewServer(bSrv.Handler())
+	defer ts.Close()
+
+	reqBody, _ := json.Marshal(protocol.CreateRoomRequest{
+		RoomID:            "rm_ws_01",
+		RoomCode:          "654321",
+		Mode:              "coop_raid",
+		BoardID:           "board-01",
+		BossID:            "enemy-01",
+		SharedBoardTheme:  "board_theme_spring_wealth",
+		SettleCallbackURL: cbSrv.URL,
+		Players: []protocol.CreateRoomPlayer{
+			{PlayerID: "p1", Nickname: "沈青岚", HeroID: "hero-01", Faction: "f01", DeckCardIDs: sim.StarterDecks["f01"], BattleToken: "bt_1"},
+			{PlayerID: "p2", Nickname: "苏小铃", HeroID: "hero-02", Faction: "f02", DeckCardIDs: sim.StarterDecks["f02"], BattleToken: "bt_2"},
+		},
+	})
+
+	// 1. Unsigned room creation MUST be rejected (401)
+	respBad, err := http.Post(ts.URL+"/internal/rooms", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("unsigned create: %v", err)
+	}
+	_ = respBad.Body.Close()
+	if respBad.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unsigned room creation, got %d", respBad.StatusCode)
+	}
+
+	// 2. Signed room creation succeeds
+	hreq, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(reqBody))
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("X-LF-Signature", signBytes(secret, reqBody))
+	respOK, err := http.DefaultClient.Do(hreq)
+	if err != nil || respOK.StatusCode != http.StatusOK {
+		t.Fatalf("signed room creation failed: err=%v status=%v", err, respOK)
+	}
+	_ = respOK.Body.Close()
+
+	// 3. Connect both players via WS, test rapid reconnect on p1 (race safety), send firework, concede -> signed settle callback!
+	wsBase := strings.Replace(ts.URL, "http://", "ws://", 1)
+	c1, err := ws.Dial(wsBase + "/ws/battle?room_id=rm_ws_01&player_id=p1&token=bt_1")
+	if err != nil {
+		t.Fatalf("dial p1: %v", err)
+	}
+	c2, err := ws.Dial(wsBase + "/ws/battle?room_id=rm_ws_01&player_id=p2&token=bt_2")
+	if err != nil {
+		t.Fatalf("dial p2: %v", err)
+	}
+	defer c2.Close()
+
+	// Read initial snapshot on c1
+	_, rawSnap, err := c1.ReadMessage()
+	if err != nil {
+		t.Fatalf("read snap c1: %v", err)
+	}
+	var snap protocol.BattleSnapshot
+	_ = json.Unmarshal(rawSnap, &snap)
+	if snap.SharedBoardTheme != "board_theme_spring_wealth" || snap.PlayerCount != 2 {
+		t.Fatalf("unexpected initial WS snapshot: %+v", snap)
+	}
+
+	// Reconnect p1 while old connection still open (verifies trySend/closeOnce race safety)
+	c1New, err := ws.Dial(wsBase + "/ws/battle?room_id=rm_ws_01&player_id=p1&token=bt_1")
+	if err != nil {
+		t.Fatalf("reconnect p1: %v", err)
+	}
+	defer c1New.Close()
+	_ = c1.Close()
+
+	// Drain initial snapshot on reconnected socket, send firework & both concede to trigger settlement
+	_, _, _ = c1New.ReadMessage()
+	_ = c1New.WriteText([]byte(`{"type":"send_firework"}`))
+	_ = c1New.WriteText([]byte(`{"type":"concede"}`))
+	_ = c2.WriteText([]byte(`{"type":"concede"}`))
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if settled.Load() > 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if settled.Load() != 1 {
+		t.Fatalf("expected exactly 1 signed settlement callback, got %d", settled.Load())
+	}
+}
