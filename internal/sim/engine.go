@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sort"
 	"sync"
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/protocol"
@@ -44,6 +45,8 @@ func (c *CardInstance) toView() protocol.CardInstanceView {
 		CanAttack:  c.CanAttack,
 		Effect:     c.Def.Effect,
 		ArtPath:    c.Def.ArtPath,
+		Lore:       c.Def.Lore,
+		VoiceLine:  c.Def.VoiceLine,
 	}
 }
 
@@ -52,6 +55,15 @@ type PlayerState struct {
 	Nickname        string
 	Hero            HeroDef
 	BattleToken     string
+	SealID          string
+	FormationID     string
+	CardFrameID     string
+	FinisherID      string
+	TablePetID      string
+	PrepLocked      bool
+	NominatedBans   []string
+	GuardActive     bool
+	MirrorUsed      bool
 	IsAI            bool
 	Connected       bool
 	HP              int
@@ -75,40 +87,80 @@ type PlayerState struct {
 }
 
 type BossState struct {
-	Def     BossDef
-	HP      int
-	MaxHP   int
-	Shield  int
-	BaseAtk int
-	Intent  string
-	Minions []*CardInstance
+	Def               BossDef
+	HP                int
+	MaxHP             int
+	Shield            int
+	BaseAtk           int
+	Intent            string
+	TelegraphKind     string
+	TelegraphTargetID string
+	Exposed           bool
+	HealSuppressed    bool
+	EscortAlive       bool
+	EscortHP          int
+	EscortMaxHP       int
+	Minions           []*CardInstance
 }
 
 type BattleRoom struct {
-	mu               sync.Mutex
-	RoomID           string
-	RoomCode         string
-	Mode             string
-	Phase            string // mulligan, battle, finished
-	BoardID          string
-	WeeklyAffixID    string
-	WeeklyAffixName  string
-	SharedBoardTheme string
-	SharedFXSkin     string
-	SettleCallback   string
-	TurnNumber       int
-	ActiveIdx        int
-	WinnerTeam       string
-	LastEvent        string
-	FireworkCount    int
-	AdventureActive  bool
-	AdventureRerolls int
-	AdventureOptions []protocol.AdventureOption
-	Boss             *BossState
-	Players          []*PlayerState
-	nextInstSeq      int
-	rng              *rand.Rand
-	settledSent      bool
+	mu                    sync.Mutex
+	RoomID                string
+	RoomCode              string
+	Mode                  string
+	Phase                 string // prep, mulligan, battle, finished
+	BoardID               string
+	ActiveFormationID     string
+	CurrentStance         string // "", "minion_stance", "spell_stance"
+	WuxingSynergyTurn     bool
+	BanSlots              int
+	BannedCardIDs         []string
+	WeeklyAffixID         string
+	WeeklyAffixName       string
+	SharedBoardTheme      string
+	SharedFXSkin          string
+	TriggeredFinisherID   string
+	LastCelebrationBanner string
+	LastSpellEffect       string
+	LastSpellValue        int
+	SettleCallback        string
+	TurnNumber            int
+	ActiveIdx             int
+	WinnerTeam            string
+	LastEvent             string
+	FireworkCount         int
+	AdventureActive       bool
+	AdventureRerolls      int
+	AdventureOptions      []protocol.AdventureOption
+	Boss                  *BossState
+	Players               []*PlayerState
+	nextInstSeq           int
+	rng                   *rand.Rand
+	settledSent           bool
+}
+
+func isValidSeal(id string) bool {
+	switch id {
+	case "seal_pierce", "seal_ward", "seal_flow", "seal_mirror":
+		return true
+	}
+	return false
+}
+
+func isValidFormation(id string) bool {
+	switch id {
+	case "form_metal", "form_earth", "form_wood", "form_water", "form_fire":
+		return true
+	}
+	return false
+}
+
+func formationCounters(a, b string) bool {
+	return (a == "form_metal" && b == "form_earth") ||
+		(a == "form_earth" && b == "form_wood") ||
+		(a == "form_wood" && b == "form_water") ||
+		(a == "form_water" && b == "form_fire") ||
+		(a == "form_fire" && b == "form_metal")
 }
 
 func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, error) {
@@ -126,31 +178,52 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 	if boardID == "" {
 		boardID = "board-01"
 	}
+	hostForm := req.HostFormationID
+	if !isValidFormation(hostForm) {
+		hostForm = "form_metal"
+	}
+	banSlots := req.BanSlots
+	if banSlots < 0 {
+		banSlots = 0
+	}
+	if banSlots > 3 {
+		banSlots = 3
+	}
+	startPhase := "mulligan"
+	if req.EnablePrep || banSlots > 0 {
+		startPhase = "prep"
+	}
+
 	r := &BattleRoom{
-		RoomID:           req.RoomID,
-		RoomCode:         req.RoomCode,
-		Mode:             mode,
-		Phase:            "mulligan",
-		BoardID:          boardID,
-		WeeklyAffixID:    req.WeeklyAffixID,
-		WeeklyAffixName:  req.WeeklyAffixName,
-		SharedBoardTheme: req.SharedBoardTheme,
-		SharedFXSkin:     req.SharedFXSkin,
-		SettleCallback:   req.SettleCallbackURL,
-		TurnNumber:       1,
-		AdventureRerolls: 1,
-		rng:              rand.New(rand.NewSource(seed)),
+		RoomID:            req.RoomID,
+		RoomCode:          req.RoomCode,
+		Mode:              mode,
+		Phase:             startPhase,
+		BoardID:           boardID,
+		ActiveFormationID: hostForm,
+		BanSlots:          banSlots,
+		BannedCardIDs:     []string{},
+		WeeklyAffixID:     req.WeeklyAffixID,
+		WeeklyAffixName:   req.WeeklyAffixName,
+		SharedBoardTheme:  req.SharedBoardTheme,
+		SharedFXSkin:      req.SharedFXSkin,
+		SettleCallback:    req.SettleCallbackURL,
+		TurnNumber:        1,
+		AdventureRerolls:  1,
+		rng:               rand.New(rand.NewSource(seed)),
+	}
+	if mode == "stance_shift" {
+		r.CurrentStance = "minion_stance"
 	}
 
 	for idx, cp := range req.Players {
 		ps := r.initPlayerState(cp, false)
-		// Apply Earth Weekly Affix (+3 armor) cleanly at match start
 		if req.WeeklyAffixID == "affix_earth_ward" {
 			ps.Armor += 3
 		}
 		opening := 3
 		giveCoin := false
-		if mode == "coop_raid" || mode == "tutorial" {
+		if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" {
 			opening = 4
 			giveCoin = true
 		} else if idx > 0 {
@@ -166,15 +239,17 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		r.Players = append(r.Players, ps)
 	}
 
-	// If solo player launches duel_pvp, spawn an authoritative AI sparring Daoist opponent!
-	if mode == "duel_pvp" && len(r.Players) == 1 && req.FillAIOpponent {
+	if (mode == "duel_pvp" || mode == "stance_shift") && len(r.Players) == 1 && req.FillAIOpponent {
 		ai := r.initPlayerState(protocol.CreateRoomPlayer{
 			PlayerID:    "ai_sparring_daoist",
 			Nickname:    "云台切磋道友(AI)",
 			HeroID:      "hero-02",
 			Faction:     "f02",
+			SealID:      "seal_ward",
+			FormationID: "form_earth",
 			DeckCardIDs: StarterDecks["f02"],
 		}, true)
+		ai.PrepLocked = true
 		ai.MulliganDone = true
 		for i := 0; i < 4; i++ {
 			r.drawOneLocked(ai)
@@ -183,8 +258,7 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		r.Players = append(r.Players, ai)
 	}
 
-	// Setup Boss for coop_raid & tutorial (scales cleanly for 1..5 players!)
-	if mode == "coop_raid" || mode == "tutorial" {
+	if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" {
 		bDef, ok := BossByID[req.BossID]
 		if !ok {
 			bDef = AllBosses[0]
@@ -197,11 +271,21 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 			MaxHP:   scaledHP,
 			Shield:  nHumans * 2,
 			BaseAtk: bDef.BaseAtk,
-			Intent:  fmt.Sprintf("下回合造成 %d 点群体灵压并召唤护卫", bDef.BaseAtk),
 		}
+		if mode == "escort_rescue" {
+			r.Boss.EscortAlive = true
+			r.Boss.EscortHP = 12
+			r.Boss.EscortMaxHP = 12
+		}
+		r.setBossTelegraphLocked()
 	}
 
-	r.LastEvent = fmt.Sprintf("对局已开启（%s · %d人弹性开战），请确认初始换牌。", mode, r.humanCountLocked())
+	if startPhase == "prep" {
+		r.LastEvent = fmt.Sprintf("战前 15 秒明牌变阵已开启（可切换免费道印/阵法，禁牌位:%d），全员锁定即刻进换牌。", banSlots)
+	} else {
+		r.applyOpeningSealsAndFormationsLocked()
+		r.LastEvent = fmt.Sprintf("对局已开启（%s · %d人弹性开战），请确认初始换牌。", mode, r.humanCountLocked())
+	}
 	return r, nil
 }
 
@@ -214,11 +298,24 @@ func (r *BattleRoom) initPlayerState(cp protocol.CreateRoomPlayer, isAI bool) *P
 	if len(deckIDs) == 0 {
 		deckIDs = StarterDecks[hero.Faction]
 	}
+	sealID := cp.SealID
+	if !isValidSeal(sealID) {
+		sealID = "seal_pierce"
+	}
+	formID := cp.FormationID
+	if !isValidFormation(formID) {
+		formID = "form_metal"
+	}
 	ps := &PlayerState{
 		PlayerID:    cp.PlayerID,
 		Nickname:    cp.Nickname,
 		Hero:        hero,
 		BattleToken: cp.BattleToken,
+		SealID:      sealID,
+		FormationID: formID,
+		CardFrameID: cp.CardFrameID,
+		FinisherID:  cp.FinisherID,
+		TablePetID:  cp.TablePetID,
 		IsAI:        isAI,
 		Connected:   isAI,
 		HP:          hero.MaxHP,
@@ -232,9 +329,55 @@ func (r *BattleRoom) initPlayerState(cp protocol.CreateRoomPlayer, isAI bool) *P
 			ps.Deck = append(ps.Deck, r.newInstLocked(def))
 		}
 	}
-	// Deterministic shuffle
 	r.rng.Shuffle(len(ps.Deck), func(i, j int) { ps.Deck[i], ps.Deck[j] = ps.Deck[j], ps.Deck[i] })
 	return ps
+}
+
+func (r *BattleRoom) applyOpeningSealsAndFormationsLocked() {
+	for _, p := range r.Players {
+		if p.SealID == "seal_ward" {
+			p.Armor += 4
+		}
+		if p.SealID == "seal_flow" {
+			r.drawOneLocked(p)
+		}
+		form := r.ActiveFormationID
+		if r.Boss == nil {
+			form = p.FormationID
+		}
+		if form == "form_earth" {
+			p.Armor += 2
+		}
+		if form == "form_water" {
+			r.drawOneLocked(p)
+		}
+	}
+}
+
+func (r *BattleRoom) setBossTelegraphLocked() {
+	if r.Boss == nil {
+		return
+	}
+	// Xuanming-style 1-turn ahead explicit boss telegraphing so squad can guard/parry!
+	alive := make([]*PlayerState, 0, len(r.Players))
+	for _, p := range r.Players {
+		if p.Alive {
+			alive = append(alive, p)
+		}
+	}
+	if len(alive) == 0 {
+		return
+	}
+	if r.TurnNumber%2 == 1 {
+		target := alive[(r.TurnNumber-1)%len(alive)]
+		r.Boss.TelegraphKind = "heavy_cleave"
+		r.Boss.TelegraphTargetID = target.PlayerID
+		r.Boss.Intent = fmt.Sprintf("下回合重劈点名「%s」（%d伤，化劲守势可减半并触发破绽！）", target.Nickname, r.Boss.BaseAtk*2)
+	} else {
+		r.Boss.TelegraphKind = "boss_heal"
+		r.Boss.TelegraphTargetID = ""
+		r.Boss.Intent = fmt.Sprintf("下回合蓄力回春（+4血，并群攻 %d 伤；可用破盾/断脉压制）", r.Boss.BaseAtk)
+	}
 }
 
 func (r *BattleRoom) newInstLocked(def CardDef) *CardInstance {
@@ -333,7 +476,7 @@ func (r *BattleRoom) buildSettlementLocked() protocol.SettlementPayload {
 			continue
 		}
 		won := false
-		if r.Mode == "coop_raid" || r.Mode == "tutorial" {
+		if r.Boss != nil {
 			won = r.WinnerTeam == "players"
 		} else {
 			won = r.WinnerTeam == p.PlayerID
@@ -374,6 +517,11 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 				hand = append(hand, h.toView())
 			}
 		}
+		// Keep opponent's live prep seal choice blind during prep phase in PvP!
+		sealVisible := p.SealID
+		if r.Phase == "prep" && r.Boss == nil && p.PlayerID != viewerPlayerID {
+			sealVisible = "hidden_during_prep"
+		}
 		pViews = append(pViews, protocol.PlayerBattleView{
 			PlayerID:        p.PlayerID,
 			Nickname:        p.Nickname,
@@ -381,6 +529,13 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 			HeroName:        p.Hero.Name,
 			HeroPowerName:   p.Hero.HeroPowerName,
 			HeroPowerUsed:   p.HeroPowerUsed,
+			SealID:          sealVisible,
+			FormationID:     p.FormationID,
+			CardFrameID:     p.CardFrameID,
+			FinisherID:      p.FinisherID,
+			TablePetID:      p.TablePetID,
+			PrepLocked:      p.PrepLocked,
+			GuardActive:     p.GuardActive,
 			IsAI:            p.IsAI,
 			Connected:       p.Connected,
 			HP:              p.HP,
@@ -409,47 +564,134 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 			bMinions = append(bMinions, m.toView())
 		}
 		bossView = &protocol.BossView{
-			BossID:  r.Boss.Def.ID,
-			Name:    r.Boss.Def.Name,
-			Title:   r.Boss.Def.Title,
-			HP:      r.Boss.HP,
-			MaxHP:   r.Boss.MaxHP,
-			Shield:  r.Boss.Shield,
-			BaseAtk: r.Boss.BaseAtk,
-			Intent:  r.Boss.Intent,
-			Minions: bMinions,
+			BossID:            r.Boss.Def.ID,
+			Name:              r.Boss.Def.Name,
+			Title:             r.Boss.Def.Title,
+			HP:                r.Boss.HP,
+			MaxHP:             r.Boss.MaxHP,
+			Shield:            r.Boss.Shield,
+			BaseAtk:           r.Boss.BaseAtk,
+			Intent:            r.Boss.Intent,
+			TelegraphKind:     r.Boss.TelegraphKind,
+			TelegraphTargetID: r.Boss.TelegraphTargetID,
+			Exposed:           r.Boss.Exposed,
+			EscortAlive:       r.Boss.EscortAlive,
+			EscortHP:          r.Boss.EscortHP,
+			EscortMaxHP:       r.Boss.EscortMaxHP,
+			Minions:           bMinions,
 		}
 	}
 	advOpts := append([]protocol.AdventureOption(nil), r.AdventureOptions...)
 	if advOpts == nil {
 		advOpts = []protocol.AdventureOption{}
 	}
+	banned := append([]string(nil), r.BannedCardIDs...)
+	if banned == nil {
+		banned = []string{}
+	}
 	return protocol.BattleSnapshot{
-		Type:             "state_snapshot",
-		RoomID:           r.RoomID,
-		RoomCode:         r.RoomCode,
-		Mode:             r.Mode,
-		Phase:            r.Phase,
-		BoardID:          r.BoardID,
-		SharedBoardTheme: r.SharedBoardTheme,
-		SharedFXSkin:     r.SharedFXSkin,
-		WeeklyAffixName:  r.WeeklyAffixName,
-		TurnNumber:       r.TurnNumber,
-		ActivePlayerID:   activeID,
-		PlayerCount:      r.humanCountLocked(),
-		WinnerTeam:       r.WinnerTeam,
-		LastEvent:        r.LastEvent,
-		FireworkCount:    r.FireworkCount,
-		AdventureActive:  r.AdventureActive,
-		AdventureRerolls: r.AdventureRerolls,
-		AdventureOptions: advOpts,
-		Boss:             bossView,
-		Players:          pViews,
-		CombatBonus:      0,
+		Type:                  "state_snapshot",
+		RoomID:                r.RoomID,
+		RoomCode:              r.RoomCode,
+		Mode:                  r.Mode,
+		Phase:                 r.Phase,
+		BoardID:               r.BoardID,
+		ActiveFormationID:     r.ActiveFormationID,
+		CurrentStance:         r.CurrentStance,
+		WuxingSynergyTurn:     r.WuxingSynergyTurn,
+		BanSlots:              r.BanSlots,
+		BannedCardIDs:         banned,
+		SharedBoardTheme:      r.SharedBoardTheme,
+		SharedFXSkin:          r.SharedFXSkin,
+		TriggeredFinisherID:   r.TriggeredFinisherID,
+		LastCelebrationBanner: r.LastCelebrationBanner,
+		WeeklyAffixName:       r.WeeklyAffixName,
+		TurnNumber:            r.TurnNumber,
+		ActivePlayerID:        activeID,
+		PlayerCount:           r.humanCountLocked(),
+		WinnerTeam:            r.WinnerTeam,
+		LastEvent:             r.LastEvent,
+		FireworkCount:         r.FireworkCount,
+		AdventureActive:       r.AdventureActive,
+		AdventureRerolls:      r.AdventureRerolls,
+		AdventureOptions:      advOpts,
+		Boss:                  bossView,
+		Players:               pViews,
+		CombatBonus:           0,
 	}
 }
 
-// ApplyAction validates and applies a player command authoritatively.
+func (r *BattleRoom) finalizePrepLocked() {
+	// Deterministic vote-ranked Ban aggregation (exempts 0-1 cost base cards & 借气符 so nobody gets stranded)
+	if r.BanSlots > 0 {
+		votes := map[string]int{}
+		for _, p := range r.Players {
+			seen := map[string]bool{}
+			for _, cid := range p.NominatedBans {
+				def, ok := CardByID[cid]
+				if !ok || !def.Collectible || def.Cost <= 1 || seen[cid] {
+					continue
+				}
+				seen[cid] = true
+				votes[cid]++
+			}
+		}
+		type kv struct {
+			id string
+			v  int
+		}
+		ranked := make([]kv, 0, len(votes))
+		for k, v := range votes {
+			ranked = append(ranked, kv{id: k, v: v})
+		}
+		sort.Slice(ranked, func(i, j int) bool {
+			if ranked[i].v != ranked[j].v {
+				return ranked[i].v > ranked[j].v
+			}
+			return ranked[i].id < ranked[j].id
+		})
+		limit := r.BanSlots * 2
+		if limit > len(ranked) {
+			limit = len(ranked)
+		}
+		banSet := map[string]bool{}
+		r.BannedCardIDs = make([]string, 0, limit)
+		for i := 0; i < limit; i++ {
+			r.BannedCardIDs = append(r.BannedCardIDs, ranked[i].id)
+			banSet[ranked[i].id] = true
+		}
+		// Remove banned cards symmetrically from decks/hands and replace drawn slots cleanly
+		for _, p := range r.Players {
+			newDeck := make([]*CardInstance, 0, len(p.Deck))
+			for _, c := range p.Deck {
+				if !banSet[c.Def.ID] {
+					newDeck = append(newDeck, c)
+				}
+			}
+			p.Deck = newDeck
+			replaced := 0
+			newHand := make([]*CardInstance, 0, len(p.Hand))
+			for _, c := range p.Hand {
+				if banSet[c.Def.ID] {
+					replaced++
+				} else {
+					newHand = append(newHand, c)
+				}
+			}
+			p.Hand = newHand
+			for i := 0; i < replaced; i++ {
+				r.drawOneLocked(p)
+			}
+		}
+	}
+	if len(r.Players) > 0 {
+		r.ActiveFormationID = r.Players[0].FormationID
+	}
+	r.applyOpeningSealsAndFormationsLocked()
+	r.Phase = "mulligan"
+	r.LastEvent = fmt.Sprintf("战前变阵亮牌完毕（双边共禁 %d 张牌），进入换牌阶段！", len(r.BannedCardIDs))
+}
+
 func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -469,12 +711,76 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		r.LastEvent = fmt.Sprintf("%s 燃放了新春招财烟花！（纯视觉同乐，0战斗数值）", ps.Nickname)
 		return false, nil
 	}
+	if act.Type == "trigger_celebration" {
+		ps.FireworksUsed++
+		r.FireworkCount++
+		banner := "金元宝红包雨从天而降，全桌道友同乐！（0战斗数值）"
+		if act.CelebrationID == "celebrate_spring_tea" {
+			banner = "仙茶清香满桌，全队共饮贺岁！（0战斗数值）"
+		}
+		r.LastCelebrationBanner = fmt.Sprintf("%s：%s", ps.Nickname, banner)
+		r.LastEvent = r.LastCelebrationBanner
+		return false, nil
+	}
 	if act.Type == "concede" {
 		ps.Alive = false
 		ps.HP = 0
 		r.LastEvent = fmt.Sprintf("%s 选择了认输退出本局。", ps.Nickname)
 		r.evaluateVictoryLocked()
 		return r.Phase == "finished", nil
+	}
+
+	// Pre-battle 15-second tactical prep & sync dark ban phase
+	if r.Phase == "prep" {
+		switch act.Type {
+		case "switch_seal":
+			if ps.PrepLocked {
+				return false, errors.New("prep already locked")
+			}
+			if !isValidSeal(act.SealID) {
+				return false, errors.New("invalid dao seal")
+			}
+			ps.SealID = act.SealID
+			r.LastEvent = fmt.Sprintf("%s 临场调整了免费道印。", ps.Nickname)
+			return false, nil
+		case "switch_formation":
+			if ps.PrepLocked {
+				return false, errors.New("prep already locked")
+			}
+			if !isValidFormation(act.FormationID) {
+				return false, errors.New("invalid formation")
+			}
+			ps.FormationID = act.FormationID
+			r.LastEvent = fmt.Sprintf("%s 临场切换了五行阵法。", ps.Nickname)
+			return false, nil
+		case "nominate_bans":
+			if ps.PrepLocked {
+				return false, errors.New("prep already locked")
+			}
+			if len(act.BanCardIDs) > r.BanSlots {
+				return false, fmt.Errorf("max %d ban nominations allowed", r.BanSlots)
+			}
+			ps.NominatedBans = append([]string(nil), act.BanCardIDs...)
+			r.LastEvent = fmt.Sprintf("%s 提交了暗禁提名。", ps.Nickname)
+			return false, nil
+		case "lock_prep":
+			ps.PrepLocked = true
+			allLocked := true
+			for _, p := range r.Players {
+				if !p.PrepLocked {
+					allLocked = false
+					break
+				}
+			}
+			if allLocked {
+				r.finalizePrepLocked()
+			} else {
+				r.LastEvent = fmt.Sprintf("%s 已锁定战前变阵，等待其他道友。", ps.Nickname)
+			}
+			return false, nil
+		default:
+			return false, errors.New("finish tactical prep (lock_prep) before mulligan")
+		}
 	}
 
 	if r.Phase == "mulligan" {
@@ -484,7 +790,6 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		if ps.MulliganDone {
 			return false, nil
 		}
-		// Swap selected opening cards back into deck and draw replacements (never swap 借气符)
 		for _, idx := range act.ReplaceIndices {
 			if idx >= 0 && idx < len(ps.Hand) && ps.Hand[idx].Def.ID != "system-compensation-01" && len(ps.Deck) > 0 {
 				old := ps.Hand[idx]
@@ -520,9 +825,7 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		return false, nil
 	}
 
-	// Turn ownership check: in coop_raid all alive players act simultaneously each round;
-	// in duel_pvp / arena_table players take strict alternating turns.
-	if r.Mode == "duel_pvp" || r.Mode == "arena_table" {
+	if r.Mode == "duel_pvp" || r.Mode == "arena_table" || r.Mode == "stance_shift" {
 		if r.Players[r.ActiveIdx].PlayerID != ps.PlayerID {
 			return false, errors.New("not your turn")
 		}
@@ -537,6 +840,10 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		}
 	case "hero_power":
 		if err := r.useHeroPowerLocked(ps, act.TargetID); err != nil {
+			return false, err
+		}
+	case "defend_guard":
+		if err := r.defendGuardLocked(ps); err != nil {
 			return false, err
 		}
 	case "attack":
@@ -555,6 +862,62 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 
 	r.evaluateVictoryLocked()
 	return r.Phase == "finished", nil
+}
+
+func (r *BattleRoom) defendGuardLocked(ps *PlayerState) error {
+	if ps.GuardActive {
+		return errors.New("guard already active this turn")
+	}
+	if ps.Mana < 1 {
+		return errors.New("insufficient mana for defend_guard (need 1)")
+	}
+	ps.Mana--
+	ps.GuardActive = true
+	ps.Armor += 4
+	r.LastEvent = fmt.Sprintf("%s 运起「化劲守势」（+4护甲，若接下首领点名重劈将触发破绽！）。", ps.Nickname)
+	return nil
+}
+
+func (r *BattleRoom) computeDamageModsLocked(src *PlayerState, raw int, isSpell bool) int {
+	dmg := raw
+	if dmg <= 0 {
+		return 0
+	}
+	form := r.ActiveFormationID
+	if r.Boss == nil {
+		form = src.FormationID
+	}
+	if form == "form_metal" {
+		dmg++
+	}
+	if form == "form_fire" && isSpell {
+		dmg++
+	}
+	if r.WuxingSynergyTurn {
+		dmg += 2
+	}
+	if r.Mode == "stance_shift" {
+		if (isSpell && r.CurrentStance == "spell_stance") || (!isSpell && r.CurrentStance == "minion_stance") {
+			dmg = (dmg * 120) / 100
+			if dmg == raw {
+				dmg++
+			}
+		}
+	}
+	if r.Boss != nil {
+		if r.Boss.Exposed {
+			dmg = (dmg * 125) / 100
+		}
+		if src.SealID == "seal_pierce" && (r.Boss.Shield > 0 || r.Boss.Exposed) {
+			dmg += 2
+		}
+	} else {
+		opp := r.findOpponentLocked(src.PlayerID, "")
+		if opp != nil && formationCounters(src.FormationID, opp.FormationID) {
+			dmg++
+		}
+	}
+	return dmg
 }
 
 func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) error {
@@ -583,7 +946,7 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 	switch card.Def.Type {
 	case "minion":
 		ps.Board = append(ps.Board, card)
-		r.LastEvent = fmt.Sprintf("%s 召唤了灵侍「%s」(%d/%d)。", ps.Nickname, card.Def.Name, card.Attack, card.Health)
+		r.LastEvent = fmt.Sprintf("%s 召唤灵侍「%s」(%d/%d) %s", ps.Nickname, card.Def.Name, card.Attack, card.Health, card.Def.VoiceLine)
 		switch card.Def.Effect {
 		case "battlecry_draw":
 			for i := 0; i < card.Def.EffectValue; i++ {
@@ -592,7 +955,7 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 		case "battlecry_heal":
 			r.healPlayerLocked(ps, card.Def.EffectValue)
 		case "battlecry_damage":
-			r.dealDamageToTargetLocked(ps, targetID, card.Def.EffectValue)
+			r.dealDamageToTargetLocked(ps, targetID, r.computeDamageModsLocked(ps, card.Def.EffectValue, true))
 		case "battlecry_summon":
 			if len(ps.Board) < MaxBoardMinions && card.Def.SummonToken != "" {
 				if tDef, ok := CardByID[card.Def.SummonToken]; ok {
@@ -605,36 +968,16 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 		if r.WeeklyAffixID == "affix_fire_forge" && (card.Def.Effect == "damage" || card.Def.Effect == "aoe_damage") {
 			val++
 		}
-		switch card.Def.Effect {
-		case "temp_mana":
-			ps.Mana += val
-			r.LastEvent = fmt.Sprintf("%s 施放了「%s」，获得 %d 点临时灵气。", ps.Nickname, card.Def.Name, val)
-		case "damage":
-			r.dealDamageToTargetLocked(ps, targetID, val)
-			r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点法术伤害。", ps.Nickname, card.Def.Name, val)
-		case "aoe_damage":
-			r.dealAoEDamageLocked(ps, val)
-			r.LastEvent = fmt.Sprintf("%s 施放群体法术「%s」，造成 %d 点伤害。", ps.Nickname, card.Def.Name, val)
-		case "heal_team":
-			if r.Mode == "coop_raid" {
-				for _, mate := range r.Players {
-					if mate.Alive {
-						r.healPlayerLocked(mate, val)
-					}
-				}
-			} else {
-				r.healPlayerLocked(ps, val)
-			}
-			r.LastEvent = fmt.Sprintf("%s 施放「%s」，恢复 %d 点元气。", ps.Nickname, card.Def.Name, val)
-		case "armor_and_draw":
-			ps.Armor += val
-			r.drawOneLocked(ps)
-			r.LastEvent = fmt.Sprintf("%s 施放「%s」，获得 %d 点护甲并抽1张牌。", ps.Nickname, card.Def.Name, val)
-		case "draw":
-			for i := 0; i < val; i++ {
-				r.drawOneLocked(ps)
-			}
-			r.LastEvent = fmt.Sprintf("%s 施放「%s」，抽取 %d 张灵符。", ps.Nickname, card.Def.Name, val)
+		r.resolveSpellEffectLocked(ps, card.Def.Name, card.Def.Effect, val, targetID)
+		if card.Def.Effect != "temp_mana" && card.Def.Effect != "copy_last_spell" {
+			r.LastSpellEffect = card.Def.Effect
+			r.LastSpellValue = val
+		}
+		// Seal Mirror (玄镜映印): once per match echo non-coin spell bonus!
+		if ps.SealID == "seal_mirror" && !ps.MirrorUsed && card.Def.Effect != "temp_mana" {
+			ps.MirrorUsed = true
+			r.dealDamageToTargetLocked(ps, targetID, 2)
+			r.LastEvent += " [玄镜映印触发额外2伤！]"
 		}
 	case "relic":
 		dur := card.Durability
@@ -643,9 +986,75 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 		}
 		ps.RelicAttack = card.Attack
 		ps.RelicDurability = dur
-		r.LastEvent = fmt.Sprintf("%s 装备法器「%s」(%d攻/%d耐久)。", ps.Nickname, card.Def.Name, ps.RelicAttack, ps.RelicDurability)
+		r.LastEvent = fmt.Sprintf("%s 装备法器「%s」(%d攻/%d耐久) %s", ps.Nickname, card.Def.Name, ps.RelicAttack, ps.RelicDurability, card.Def.VoiceLine)
 	}
 	return nil
+}
+
+func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string, val int, targetID string) {
+	switch eff {
+	case "temp_mana":
+		ps.Mana += val
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，获得 %d 点临时灵气。", ps.Nickname, name, val)
+	case "copy_last_spell":
+		// Xuanming A41 玄镜映法 archetype!
+		if r.LastSpellEffect != "" {
+			r.resolveSpellEffectLocked(ps, name+"(映法)", r.LastSpellEffect, r.LastSpellValue, targetID)
+		} else {
+			dmg := r.computeDamageModsLocked(ps, val, true)
+			r.dealDamageToTargetLocked(ps, targetID, dmg)
+			r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点映法伤害。", ps.Nickname, name, dmg)
+		}
+	case "rebirth_blessing":
+		if r.Boss != nil {
+			for _, mate := range r.Players {
+				if mate.Alive {
+					r.healPlayerLocked(mate, val)
+					mate.Armor += 3
+				}
+			}
+		} else {
+			r.healPlayerLocked(ps, val)
+			ps.Armor += 3
+		}
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，全队恢复 %d 元气并获 3 点回生护甲。", ps.Nickname, name, val)
+	case "shield_break":
+		if r.Boss != nil {
+			r.Boss.Shield = 0
+			r.Boss.HealSuppressed = true
+		}
+		dmg := r.computeDamageModsLocked(ps, val, true)
+		r.dealDamageToTargetLocked(ps, targetID, dmg)
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，击碎护盾并压制回春，造成 %d 伤！", ps.Nickname, name, dmg)
+	case "damage":
+		dmg := r.computeDamageModsLocked(ps, val, true)
+		r.dealDamageToTargetLocked(ps, targetID, dmg)
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点法术伤害。", ps.Nickname, name, dmg)
+	case "aoe_damage":
+		dmg := r.computeDamageModsLocked(ps, val, true)
+		r.dealAoEDamageLocked(ps, dmg)
+		r.LastEvent = fmt.Sprintf("%s 施放群体法术「%s」，造成 %d 点伤害。", ps.Nickname, name, dmg)
+	case "heal_team":
+		if r.Boss != nil {
+			for _, mate := range r.Players {
+				if mate.Alive {
+					r.healPlayerLocked(mate, val)
+				}
+			}
+		} else {
+			r.healPlayerLocked(ps, val)
+		}
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，恢复 %d 点元气。", ps.Nickname, name, val)
+	case "armor_and_draw":
+		ps.Armor += val
+		r.drawOneLocked(ps)
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，获得 %d 点护甲并抽1张牌。", ps.Nickname, name, val)
+	case "draw":
+		for i := 0; i < val; i++ {
+			r.drawOneLocked(ps)
+		}
+		r.LastEvent = fmt.Sprintf("%s 施放「%s」，抽取 %d 张灵符。", ps.Nickname, name, val)
+	}
 }
 
 func (r *BattleRoom) useHeroPowerLocked(ps *PlayerState, targetID string) error {
@@ -659,15 +1068,17 @@ func (r *BattleRoom) useHeroPowerLocked(ps *PlayerState, targetID string) error 
 	ps.HeroPowerUsed = true
 	switch ps.Hero.HeroPowerID {
 	case "hp_sword_slash":
-		r.dealDamageToTargetLocked(ps, targetID, 2)
-		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「剑气斩」，造成 2 点伤害。", ps.Nickname)
+		dmg := r.computeDamageModsLocked(ps, 2, true)
+		r.dealDamageToTargetLocked(ps, targetID, dmg)
+		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「剑气斩」，造成 %d 点伤害。", ps.Nickname, dmg)
 	case "hp_talisman_draw":
-		r.dealDamageToTargetLocked(ps, targetID, 1)
+		dmg := r.computeDamageModsLocked(ps, 1, true)
+		r.dealDamageToTargetLocked(ps, targetID, dmg)
 		ps.Armor++
 		r.drawOneLocked(ps)
-		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「灵符引」，造成 1 伤、+1护甲并抽1牌。", ps.Nickname)
+		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「灵符引」，造成 %d 伤、+1护甲并抽1牌。", ps.Nickname, dmg)
 	default:
-		if r.Mode == "coop_raid" {
+		if r.Boss != nil {
 			for _, mate := range r.Players {
 				if mate.Alive {
 					r.healPlayerLocked(mate, 3)
@@ -686,12 +1097,13 @@ func (r *BattleRoom) attackLocked(ps *PlayerState, attackerID, targetID string) 
 		if ps.RelicAttack <= 0 || ps.RelicDurability <= 0 {
 			return errors.New("no equipped relic with durability")
 		}
-		r.dealDamageToTargetLocked(ps, targetID, ps.RelicAttack)
+		dmg := r.computeDamageModsLocked(ps, ps.RelicAttack, false)
+		r.dealDamageToTargetLocked(ps, targetID, dmg)
 		ps.RelicDurability--
 		if ps.RelicDurability == 0 {
 			ps.RelicAttack = 0
 		}
-		r.LastEvent = fmt.Sprintf("%s 挥动法器发起攻击。", ps.Nickname)
+		r.LastEvent = fmt.Sprintf("%s 挥动法器发起攻击（%d伤）。", ps.Nickname, dmg)
 		return nil
 	}
 	var attacker *CardInstance
@@ -708,8 +1120,9 @@ func (r *BattleRoom) attackLocked(ps *PlayerState, attackerID, targetID string) 
 		return errors.New("minion cannot attack this turn")
 	}
 	attacker.CanAttack = false
-	r.dealDamageToTargetLocked(ps, targetID, attacker.Attack)
-	r.LastEvent = fmt.Sprintf("%s 指挥「%s」发起攻击（%d伤）。", ps.Nickname, attacker.Def.Name, attacker.Attack)
+	dmg := r.computeDamageModsLocked(ps, attacker.Attack, false)
+	r.dealDamageToTargetLocked(ps, targetID, dmg)
+	r.LastEvent = fmt.Sprintf("%s 指挥「%s」发起攻击（%d伤）。", ps.Nickname, attacker.Def.Name, dmg)
 	return nil
 }
 
@@ -717,8 +1130,16 @@ func (r *BattleRoom) dealDamageToTargetLocked(src *PlayerState, targetID string,
 	if dmg <= 0 {
 		return
 	}
-	// Raid / Tutorial: damage hits boss taunt minion first if present, else boss shield + HP
 	if r.Boss != nil {
+		// Escort rescue: explicitly targeting "escort" damages cursed escort!
+		if r.Mode == "escort_rescue" && r.Boss.EscortAlive && targetID == "escort" {
+			r.Boss.EscortHP -= dmg
+			if r.Boss.EscortHP <= 0 {
+				r.Boss.EscortHP = 0
+				r.Boss.EscortAlive = false
+			}
+			return
+		}
 		if len(r.Boss.Minions) > 0 {
 			for i, bm := range r.Boss.Minions {
 				if bm.Def.Taunt || bm.InstanceID == targetID {
@@ -741,18 +1162,19 @@ func (r *BattleRoom) dealDamageToTargetLocked(src *PlayerState, targetID string,
 			r.Boss.Shield = 0
 		}
 		r.Boss.HP -= dmg
-		if r.Boss.HP < 0 {
+		if r.Boss.HP <= 0 {
 			r.Boss.HP = 0
+			if src.FinisherID != "" {
+				r.TriggeredFinisherID = src.FinisherID
+			}
 		}
 		return
 	}
 
-	// PvP / Arena Table: pick explicit opponent or next alive opponent clockwise
 	opp := r.findOpponentLocked(src.PlayerID, targetID)
 	if opp == nil {
 		return
 	}
-	// Enforce taunt minion protection
 	for i, om := range opp.Board {
 		if om.Def.Taunt || om.InstanceID == targetID {
 			om.Health -= dmg
@@ -765,10 +1187,21 @@ func (r *BattleRoom) dealDamageToTargetLocked(src *PlayerState, targetID string,
 	}
 	src.DamageDealt += dmg
 	r.damagePlayerLocked(opp, dmg)
+	if !opp.Alive && src.FinisherID != "" {
+		r.TriggeredFinisherID = src.FinisherID
+	}
 }
 
 func (r *BattleRoom) dealAoEDamageLocked(src *PlayerState, dmg int) {
 	if r.Boss != nil {
+		// Escort Rescue mode: reckless AoE hits the cursed healer!
+		if r.Mode == "escort_rescue" && r.Boss.EscortAlive {
+			r.Boss.EscortHP -= dmg
+			if r.Boss.EscortHP <= 0 {
+				r.Boss.EscortHP = 0
+				r.Boss.EscortAlive = false
+			}
+		}
 		kept := make([]*CardInstance, 0, len(r.Boss.Minions))
 		for _, bm := range r.Boss.Minions {
 			bm.Health -= dmg
@@ -795,7 +1228,6 @@ func (r *BattleRoom) findOpponentLocked(selfID, targetID string) *PlayerState {
 			return p
 		}
 	}
-	// Find next alive seat clockwise
 	selfIdx := 0
 	for i, p := range r.Players {
 		if p.PlayerID == selfID {
@@ -909,7 +1341,7 @@ func (r *BattleRoom) handleAdventureLocked(ps *PlayerState, opt string) error {
 
 func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 	ps.TurnEnded = true
-	if r.Mode == "coop_raid" || r.Mode == "tutorial" {
+	if r.Boss != nil {
 		allEnded := true
 		for _, p := range r.Players {
 			if p.Alive && !p.TurnEnded {
@@ -921,13 +1353,42 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			r.LastEvent = fmt.Sprintf("%s 结束了本回合，等待队友行动。", ps.Nickname)
 			return
 		}
-		// Boss resolves counter-attack against alive squad members
-		if r.Boss != nil && r.Boss.HP > 0 {
-			for _, p := range r.Players {
-				if p.Alive {
-					r.damagePlayerLocked(p, r.Boss.BaseAtk)
+		// Resolve telegraphed Boss action (heavy_cleave parry triggers Exposed!)
+		parryNote := ""
+		r.Boss.Exposed = false
+		if r.Boss.HP > 0 {
+			if r.Boss.TelegraphKind == "heavy_cleave" && r.Boss.TelegraphTargetID != "" {
+				tgt := r.findPlayerLocked(r.Boss.TelegraphTargetID)
+				if tgt != nil && tgt.Alive {
+					cleaveDmg := r.Boss.BaseAtk * 2
+					if tgt.GuardActive {
+						cleaveDmg = cleaveDmg / 2
+						r.Boss.Exposed = true
+						parryNote = fmt.Sprintf("「%s」化劲成功化解重劈，首领露出破绽(+25%%易伤)！", tgt.Nickname)
+					}
+					r.damagePlayerLocked(tgt, cleaveDmg)
+				}
+			} else {
+				if !r.Boss.HealSuppressed {
+					r.Boss.HP += 4
+					if r.Boss.HP > r.Boss.MaxHP {
+						r.Boss.HP = r.Boss.MaxHP
+					}
+				}
+				for _, p := range r.Players {
+					if p.Alive {
+						r.damagePlayerLocked(p, r.Boss.BaseAtk)
+					}
 				}
 			}
+			// Escort Rescue cursed healer heals boss +3/turn while alive
+			if r.Mode == "escort_rescue" && r.Boss.EscortAlive && !r.Boss.HealSuppressed {
+				r.Boss.HP += 3
+				if r.Boss.HP > r.Boss.MaxHP {
+					r.Boss.HP = r.Boss.MaxHP
+				}
+			}
+			r.Boss.HealSuppressed = false
 			if r.TurnNumber%2 == 0 && len(r.Boss.Minions) < 3 {
 				if tDef, ok := CardByID["token-09"]; ok {
 					r.Boss.Minions = append(r.Boss.Minions, r.newInstLocked(tDef))
@@ -938,7 +1399,9 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			}
 		}
 		r.TurnNumber++
+		r.WuxingSynergyTurn = (r.TurnNumber%3 == 0)
 		for _, p := range r.Players {
+			p.GuardActive = false
 			if !p.Alive {
 				continue
 			}
@@ -946,24 +1409,30 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 				p.MaxMana++
 			}
 			p.Mana = p.MaxMana
+			if r.TurnNumber == 3 && p.SealID == "seal_flow" {
+				p.Mana++
+			}
 			p.TurnEnded = false
 			p.HeroPowerUsed = false
 			for _, m := range p.Board {
 				m.CanAttack = true
-				if r.WeeklyAffixID == "affix_wood_bloom" && m.Health < m.MaxHealth {
+				if (r.WeeklyAffixID == "affix_wood_bloom" || r.ActiveFormationID == "form_wood") && m.Health < m.MaxHealth {
 					m.Health++
 				}
 			}
+			if r.WuxingSynergyTurn {
+				r.healPlayerLocked(p, 2)
+			}
 			r.drawOneLocked(p)
 		}
+		r.setBossTelegraphLocked()
 		if r.TurnNumber == 2 || r.TurnNumber == 4 {
 			r.triggerAdventureLocked()
 		}
-		r.LastEvent = fmt.Sprintf("首领反击结束，进入第 %d 回合！全队灵气成长至 %d。", r.TurnNumber, r.Players[0].MaxMana)
+		r.LastEvent = fmt.Sprintf("进入第 %d 回合！%s %s", r.TurnNumber, parryNote, r.Boss.Intent)
 		return
 	}
 
-	// PvP / Arena Table turn rotation
 	r.advanceSeatTurnLocked()
 }
 
@@ -975,19 +1444,36 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 			r.ActiveIdx = nextIdx
 			if nextIdx == 0 {
 				r.TurnNumber++
+				r.WuxingSynergyTurn = (r.TurnNumber%3 == 0)
+				if r.Mode == "stance_shift" {
+					// Flip every 2 turns: T1-2 minion_stance, T3-4 spell_stance, T5-6 minion_stance...
+					if ((r.TurnNumber - 1) / 2)%2 == 0 {
+						r.CurrentStance = "minion_stance"
+					} else {
+						r.CurrentStance = "spell_stance"
+					}
+				}
 			}
 			cur := r.Players[nextIdx]
+			cur.GuardActive = false
 			if cur.MaxMana < MaxBaseMana {
 				cur.MaxMana++
 			}
 			cur.Mana = cur.MaxMana
+			if r.TurnNumber == 3 && cur.SealID == "seal_flow" {
+				cur.Mana++
+			}
 			cur.TurnEnded = false
 			cur.HeroPowerUsed = false
 			for _, m := range cur.Board {
 				m.CanAttack = true
 			}
 			r.drawOneLocked(cur)
-			r.LastEvent = fmt.Sprintf("轮到 %s 行动（第 %d 回合，灵气 %d）。", cur.Nickname, r.TurnNumber, cur.Mana)
+			stanceNote := ""
+			if r.CurrentStance != "" {
+				stanceNote = " | 当前易势:" + r.CurrentStance
+			}
+			r.LastEvent = fmt.Sprintf("轮到 %s 行动（第 %d 回合，灵气 %d%s）。", cur.Nickname, r.TurnNumber, cur.Mana, stanceNote)
 			if cur.IsAI {
 				r.runAITurnLocked(cur)
 			}
@@ -997,7 +1483,6 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 }
 
 func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
-	// Play first affordable card, attack with ready minions, then pass turn back cleanly.
 	for _, c := range append([]*CardInstance(nil), ai.Hand...) {
 		if c.Def.Cost <= ai.Mana && (c.Def.Type != "minion" || len(ai.Board) < MaxBoardMinions) {
 			_ = r.playCardLocked(ai, c.InstanceID, "")
@@ -1019,10 +1504,21 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 		return
 	}
 	if r.Boss != nil {
+		// Escort Rescue failure check: if cursed healer died from reckless AoE/targeting -> immediate defeat!
+		if r.Mode == "escort_rescue" && !r.Boss.EscortAlive {
+			r.Phase = "finished"
+			r.WinnerTeam = "boss"
+			r.LastEvent = "被诅咒的回春护卫已阵亡，护卫救援失败！（请避免无差别群攻误伤护卫）"
+			return
+		}
 		if r.Boss.HP <= 0 {
 			r.Phase = "finished"
 			r.WinnerTeam = "players"
-			r.LastEvent = fmt.Sprintf("秘境首领「%s」已伏诛！全队胜利！", r.Boss.Def.Name)
+			finNote := ""
+			if r.TriggeredFinisherID != "" {
+				finNote = " [触发终结演出:" + r.TriggeredFinisherID + "]"
+			}
+			r.LastEvent = fmt.Sprintf("秘境首领「%s」已伏诛！全队胜利！%s", r.Boss.Def.Name, finNote)
 			return
 		}
 		anyAlive := false

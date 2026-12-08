@@ -7,6 +7,11 @@ type CreateRoomPlayer struct {
 	Nickname    string   `json:"nickname"`
 	HeroID      string   `json:"hero_id"`
 	Faction     string   `json:"faction"`
+	SealID      string   `json:"seal_id"`
+	FormationID string   `json:"formation_id"`
+	CardFrameID string   `json:"card_frame_id"`
+	FinisherID  string   `json:"finisher_id"`
+	TablePetID  string   `json:"table_pet_id"`
 	DeckCardIDs []string `json:"deck_card_ids"`
 	BattleToken string   `json:"battle_token"`
 }
@@ -14,9 +19,12 @@ type CreateRoomPlayer struct {
 type CreateRoomRequest struct {
 	RoomID            string             `json:"room_id"`
 	RoomCode          string             `json:"room_code"`
-	Mode              string             `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial
+	Mode              string             `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial, stance_shift, escort_rescue
 	BoardID           string             `json:"board_id"`
 	BossID            string             `json:"boss_id"`
+	HostFormationID   string             `json:"host_formation_id"`
+	EnablePrep        bool               `json:"enable_prep"`
+	BanSlots          int                `json:"ban_slots"` // 0..3
 	WeeklyAffixID     string             `json:"weekly_affix_id"`
 	WeeklyAffixName   string             `json:"weekly_affix_name"`
 	SharedBoardTheme  string             `json:"shared_board_theme"`
@@ -28,12 +36,16 @@ type CreateRoomRequest struct {
 }
 
 type ClientAction struct {
-	Type           string `json:"type"` // mulligan, play_card, attack, hero_power, end_turn, adventure_choice, send_firework, concede, ping
-	ReplaceIndices []int  `json:"replace_indices"`
-	HandInstanceID string `json:"hand_instance_id"`
-	AttackerID     string `json:"attacker_id"`
-	TargetID       string `json:"target_id"` // "boss", player_id, or minion instance_id
-	OptionID       string `json:"option_id"` // adventure choice or "reroll" / "skip"
+	Type           string   `json:"type"` // switch_seal, switch_formation, nominate_bans, lock_prep, mulligan, play_card, attack, hero_power, defend_guard, end_turn, adventure_choice, send_firework, trigger_celebration, concede, ping
+	ReplaceIndices []int    `json:"replace_indices"`
+	HandInstanceID string   `json:"hand_instance_id"`
+	AttackerID     string   `json:"attacker_id"`
+	TargetID       string   `json:"target_id"` // "boss", player_id, or minion instance_id
+	OptionID       string   `json:"option_id"` // adventure choice or "reroll" / "skip"
+	SealID         string   `json:"seal_id"`
+	FormationID    string   `json:"formation_id"`
+	BanCardIDs     []string `json:"ban_card_ids"`
+	CelebrationID  string   `json:"celebration_id"`
 }
 
 type CardInstanceView struct {
@@ -51,6 +63,8 @@ type CardInstanceView struct {
 	CanAttack  bool   `json:"can_attack"`
 	Effect     string `json:"effect"`
 	ArtPath    string `json:"art_path"`
+	Lore       string `json:"lore"`
+	VoiceLine  string `json:"voice_line"`
 }
 
 type PlayerBattleView struct {
@@ -60,6 +74,13 @@ type PlayerBattleView struct {
 	HeroName        string             `json:"hero_name"`
 	HeroPowerName   string             `json:"hero_power_name"`
 	HeroPowerUsed   bool               `json:"hero_power_used"`
+	SealID          string             `json:"seal_id"`
+	FormationID     string             `json:"formation_id"`
+	CardFrameID     string             `json:"card_frame_id"`
+	FinisherID      string             `json:"finisher_id"`
+	TablePetID      string             `json:"table_pet_id"`
+	PrepLocked      bool               `json:"prep_locked"`
+	GuardActive     bool               `json:"guard_active"`
 	IsAI            bool               `json:"is_ai"`
 	Connected       bool               `json:"connected"`
 	HP              int                `json:"hp"`
@@ -82,15 +103,21 @@ type PlayerBattleView struct {
 }
 
 type BossView struct {
-	BossID   string             `json:"boss_id"`
-	Name     string             `json:"name"`
-	Title    string             `json:"title"`
-	HP       int                `json:"hp"`
-	MaxHP    int                `json:"max_hp"`
-	Shield   int                `json:"shield"`
-	BaseAtk  int                `json:"base_atk"`
-	Intent   string             `json:"intent"`
-	Minions  []CardInstanceView `json:"minions"`
+	BossID            string             `json:"boss_id"`
+	Name              string             `json:"name"`
+	Title             string             `json:"title"`
+	HP                int                `json:"hp"`
+	MaxHP             int                `json:"max_hp"`
+	Shield            int                `json:"shield"`
+	BaseAtk           int                `json:"base_atk"`
+	Intent            string             `json:"intent"`
+	TelegraphKind     string             `json:"telegraph_kind"`      // "", "heavy_cleave", "boss_heal"
+	TelegraphTargetID string             `json:"telegraph_target_id"` // PlayerID telegraphed 1 full turn ahead
+	Exposed           bool               `json:"exposed"`             // True after successful guard parry (+25% dmg taken)
+	EscortAlive       bool               `json:"escort_alive"`        // True in escort_rescue mode while cursed healer lives
+	EscortHP          int                `json:"escort_hp"`
+	EscortMaxHP       int                `json:"escort_max_hp"`
+	Minions           []CardInstanceView `json:"minions"`
 }
 
 type AdventureOption struct {
@@ -100,27 +127,34 @@ type AdventureOption struct {
 }
 
 type BattleSnapshot struct {
-	Type              string             `json:"type"` // state_snapshot, event, error
-	RoomID            string             `json:"room_id"`
-	RoomCode          string             `json:"room_code"`
-	Mode              string             `json:"mode"`
-	Phase             string             `json:"phase"` // mulligan, battle, finished
-	BoardID           string             `json:"board_id"`
-	SharedBoardTheme  string             `json:"shared_board_theme"`
-	SharedFXSkin      string             `json:"shared_fx_skin"`
-	WeeklyAffixName   string             `json:"weekly_affix_name"`
-	TurnNumber        int                `json:"turn_number"`
-	ActivePlayerID    string             `json:"active_player_id"`
-	PlayerCount       int                `json:"player_count"`
-	WinnerTeam        string             `json:"winner_team"` // "", "players", "boss", or winning player_id
-	LastEvent         string             `json:"last_event"`
-	FireworkCount     int                `json:"firework_count"`
-	AdventureActive   bool               `json:"adventure_active"`
-	AdventureRerolls  int                `json:"adventure_rerolls"`
-	AdventureOptions  []AdventureOption  `json:"adventure_options"`
-	Boss              *BossView          `json:"boss,omitempty"`
-	Players           []PlayerBattleView `json:"players"`
-	CombatBonus       int                `json:"combat_bonus"`
+	Type                  string             `json:"type"` // state_snapshot, event, error
+	RoomID                string             `json:"room_id"`
+	RoomCode              string             `json:"room_code"`
+	Mode                  string             `json:"mode"`
+	Phase                 string             `json:"phase"` // prep, mulligan, battle, finished
+	BoardID               string             `json:"board_id"`
+	ActiveFormationID     string             `json:"active_formation_id"`
+	CurrentStance         string             `json:"current_stance"` // "", "minion_stance", "spell_stance"
+	WuxingSynergyTurn     bool               `json:"wuxing_synergy_turn"`
+	BanSlots              int                `json:"ban_slots"`
+	BannedCardIDs         []string           `json:"banned_card_ids"`
+	SharedBoardTheme      string             `json:"shared_board_theme"`
+	SharedFXSkin          string             `json:"shared_fx_skin"`
+	TriggeredFinisherID   string             `json:"triggered_finisher_id"`
+	LastCelebrationBanner string             `json:"last_celebration_banner"`
+	WeeklyAffixName       string             `json:"weekly_affix_name"`
+	TurnNumber            int                `json:"turn_number"`
+	ActivePlayerID        string             `json:"active_player_id"`
+	PlayerCount           int                `json:"player_count"`
+	WinnerTeam            string             `json:"winner_team"` // "", "players", "boss", or winning player_id
+	LastEvent             string             `json:"last_event"`
+	FireworkCount         int                `json:"firework_count"`
+	AdventureActive       bool               `json:"adventure_active"`
+	AdventureRerolls      int                `json:"adventure_rerolls"`
+	AdventureOptions      []AdventureOption  `json:"adventure_options"`
+	Boss                  *BossView          `json:"boss,omitempty"`
+	Players               []PlayerBattleView `json:"players"`
+	CombatBonus           int                `json:"combat_bonus"`
 }
 
 type SettlementPlayer struct {
