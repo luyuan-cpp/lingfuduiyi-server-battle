@@ -6,6 +6,8 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+
+	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/protocol"
 )
 
 // TacticalAdvice is an optional macro directive produced asynchronously by an
@@ -182,6 +184,14 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 	playedNames := make([]string, 0, 4)
 	usedPower := false
 	usedGuard := false
+	aiSteps := make([]protocol.AITurnStepView, 0, 8)
+	aiSteps = append(aiSteps, protocol.AITurnStepView{
+		ActorName: ai.Nickname,
+		Action:    "think",
+		Summary:   fmt.Sprintf("%s 正在审视场面思索对策……", ai.Nickname),
+		FXKey:     "turn",
+		DelayMs:   460,
+	})
 
 	// Phase 1: Play cards / hero power / defensive guard via Utility scoring
 	for step := 0; step < 16; step++ {
@@ -194,6 +204,13 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 		if coin := r.findUsefulCoinLocked(ai, opp, lethal); coin != nil {
 			if err := r.playCardLocked(ai, coin.InstanceID, ""); err == nil {
 				playedNames = append(playedNames, coin.Def.Name)
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "play_card",
+					Summary:   fmt.Sprintf("%s 施放「%s」提速抢节奏", ai.Nickname, coin.Def.Name),
+					FXKey:     r.LastFXKey,
+					DelayMs:   480,
+				})
 				continue
 			}
 		}
@@ -220,16 +237,37 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 			err = r.playCardLocked(ai, chosen.cardID, chosen.targetID)
 			if err == nil && name != "" {
 				playedNames = append(playedNames, name)
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "play_card",
+					Summary:   fmt.Sprintf("%s 打出「%s」", ai.Nickname, name),
+					FXKey:     r.LastFXKey,
+					DelayMs:   560,
+				})
 			}
 		case "hero_power":
 			err = r.useHeroPowerLocked(ai, chosen.targetID)
 			if err == nil {
 				usedPower = true
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "hero_power",
+					Summary:   fmt.Sprintf("%s 发动英雄技能「%s」", ai.Nickname, ai.Hero.HeroPowerName),
+					FXKey:     "hero_power",
+					DelayMs:   520,
+				})
 			}
 		case "defend_guard":
 			err = r.defendGuardLocked(ai)
 			if err == nil {
 				usedGuard = true
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "defend_guard",
+					Summary:   fmt.Sprintf("%s 运起「化劲守势」稳固防线", ai.Nickname),
+					FXKey:     "shield",
+					DelayMs:   480,
+				})
 			}
 		}
 		if err != nil {
@@ -260,6 +298,13 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 			tgt := r.chooseAttackTargetLocked(ai, opp, dmg, lethal, w)
 			if err := r.attackLocked(ai, m.InstanceID, tgt); err == nil {
 				attacksDone++
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "attack",
+					Summary:   fmt.Sprintf("%s 指挥「%s」发起进攻（%d伤）", ai.Nickname, m.Def.Name, dmg),
+					FXKey:     "attack",
+					DelayMs:   500,
+				})
 				r.evaluateVictoryLocked()
 			}
 		}
@@ -269,14 +314,31 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 			tgt := r.chooseAttackTargetLocked(ai, opp, dmg, lethal, w)
 			if err := r.attackLocked(ai, "hero", tgt); err == nil {
 				attacksDone++
+				aiSteps = append(aiSteps, protocol.AITurnStepView{
+					ActorName: ai.Nickname,
+					Action:    "attack",
+					Summary:   fmt.Sprintf("%s 挥动法器顺势补刀（%d伤）", ai.Nickname, dmg),
+					FXKey:     "attack",
+					DelayMs:   500,
+				})
 				r.evaluateVictoryLocked()
 			}
 		}
 	}
 
 	r.evaluateVictoryLocked()
+	banterLine := pickAIBanterLine(ai, opp, len(playedNames), bias, banter, r.CurrentStance)
+	aiSteps = append(aiSteps, protocol.AITurnStepView{
+		ActorName: ai.Nickname,
+		Action:    "banter",
+		Summary:   fmt.Sprintf("%s：%s", ai.Nickname, banterLine),
+		FXKey:     "",
+		DelayMs:   450,
+	})
+	r.LastAITurnSteps = aiSteps
+
 	if r.Phase != "finished" {
-		summary := buildAITurnSummary(ai, opp, playedNames, usedPower, usedGuard, attacksDone, bias, banter, r.CurrentStance)
+		summary := buildAITurnSummary(ai, playedNames, usedPower, usedGuard, attacksDone, banterLine)
 		r.advanceSeatTurnLocked()
 		if summary != "" {
 			r.LastEvent = summary + " | " + r.LastEvent
@@ -746,7 +808,28 @@ func pickHumanLikeCandidate(cands []aiCandidate, noiseMargin float64, lethal boo
 	return cands[0]
 }
 
-func buildAITurnSummary(ai, opp *PlayerState, played []string, usedPower, usedGuard bool, attacks int, bias, llmBanter, stance string) string {
+func pickAIBanterLine(ai, opp *PlayerState, playedCount int, bias, llmBanter, stance string) string {
+	line := strings.TrimSpace(llmBanter)
+	if line != "" {
+		return line
+	}
+	switch {
+	case opp.HP+opp.Armor <= 10:
+		return "“胜势已成，道友小心这一波！”"
+	case ai.HP <= 12:
+		return "“险些失守，且稳住阵脚再寻反击。”"
+	case stance == "spell_stance" && playedCount > 0:
+		return "“顺应法术易势，正好借灵一击！”"
+	case bias == "aggressive":
+		return "“先手抢攻，不给喘息之机！”"
+	case bias == "control" || bias == "defensive":
+		return "“先清阵脚再图后手，稳扎稳打。”"
+	default:
+		return "“步步为营，请道友拆招！”"
+	}
+}
+
+func buildAITurnSummary(ai *PlayerState, played []string, usedPower, usedGuard bool, attacks int, banterLine string) string {
 	parts := make([]string, 0, 4)
 	if len(played) > 0 {
 		parts = append(parts, "打出「"+strings.Join(played, "、")+"」")
@@ -764,25 +847,7 @@ func buildAITurnSummary(ai, opp *PlayerState, played []string, usedPower, usedGu
 	if len(parts) > 0 {
 		actionText = strings.Join(parts, "，")
 	}
-
-	line := strings.TrimSpace(llmBanter)
-	if line == "" {
-		switch {
-		case opp.HP+opp.Armor <= 10:
-			line = "“胜势已成，道友小心这一波！”"
-		case ai.HP <= 12:
-			line = "“险些失守，且稳住阵脚再寻反击。”"
-		case stance == "spell_stance" && len(played) > 0:
-			line = "“顺应法术易势，正好借灵一击！”"
-		case bias == "aggressive":
-			line = "“先手抢攻，不给喘息之机！”"
-		case bias == "control" || bias == "defensive":
-			line = "“先清阵脚再图后手，稳扎稳打。”"
-		default:
-			line = "“步步为营，请道友拆招！”"
-		}
-	}
-	return fmt.Sprintf("%s %s %s", ai.Nickname, actionText, line)
+	return fmt.Sprintf("%s %s %s", ai.Nickname, actionText, banterLine)
 }
 
 // --- Boss Archetype PvE Strategy (6 distinct Daoist Bosses, zero heavy BT) ---

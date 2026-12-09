@@ -45,6 +45,9 @@ func TestAISparringLethalHoldHealAndSmartCoin(t *testing.T) {
 	if snap.Phase != "finished" || snap.WinnerTeam != ai.PlayerID {
 		t.Fatalf("expected AI to execute lethal finish, got phase=%s winner=%s humanHP=%d", snap.Phase, snap.WinnerTeam, snap.Players[0].HP)
 	}
+	if len(snap.AITurnSteps) < 3 || snap.AITurnSteps[0].Action != "think" || snap.AITurnSteps[len(snap.AITurnSteps)-1].Action != "banter" {
+		t.Fatalf("expected structured human-paced AITurnSteps (think -> plays -> banter), got %+v", snap.AITurnSteps)
+	}
 
 	// 2. Full-HP heal restraint & smart coin conservation:
 	//    AI at 30/30 HP with 1 mana, 借气符 (+1 mana), 回春露 (1 mana heal), and a 5-cost card

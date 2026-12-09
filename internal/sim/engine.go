@@ -141,6 +141,7 @@ type BattleRoom struct {
 	AdventureActive       bool
 	AdventureRerolls      int
 	AdventureOptions      []protocol.AdventureOption
+	LastAITurnSteps       []protocol.AITurnStepView
 	Boss                  *BossState
 	Players               []*PlayerState
 	nextInstSeq           int
@@ -649,6 +650,10 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 	if sigils == nil {
 		sigils = []string{}
 	}
+	aiSteps := append([]protocol.AITurnStepView(nil), r.LastAITurnSteps...)
+	if aiSteps == nil {
+		aiSteps = []protocol.AITurnStepView{}
+	}
 	return protocol.BattleSnapshot{
 		Type:                  "state_snapshot",
 		RoomID:                r.RoomID,
@@ -678,6 +683,7 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 		AdventureActive:       r.AdventureActive,
 		AdventureRerolls:      r.AdventureRerolls,
 		AdventureOptions:      advOpts,
+		AITurnSteps:           aiSteps,
 		Boss:                  bossView,
 		Players:               pViews,
 		CombatBonus:           0,
@@ -908,23 +914,29 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		if err := r.playCardLocked(ps, act.HandInstanceID, act.TargetID); err != nil {
 			return false, err
 		}
+		r.LastAITurnSteps = nil
 	case "hero_power":
 		if err := r.useHeroPowerLocked(ps, act.TargetID); err != nil {
 			return false, err
 		}
+		r.LastAITurnSteps = nil
 	case "defend_guard":
 		if err := r.defendGuardLocked(ps); err != nil {
 			return false, err
 		}
+		r.LastAITurnSteps = nil
 	case "attack":
 		if err := r.attackLocked(ps, act.AttackerID, act.TargetID); err != nil {
 			return false, err
 		}
+		r.LastAITurnSteps = nil
 	case "adventure_choice":
 		if err := r.handleAdventureLocked(ps, act.OptionID); err != nil {
 			return false, err
 		}
+		r.LastAITurnSteps = nil
 	case "end_turn":
+		r.LastAITurnSteps = nil
 		r.endTurnLocked(ps)
 	default:
 		return false, fmt.Errorf("unknown action type: %s", act.Type)
@@ -1564,6 +1576,19 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 		}
 		r.setBossTelegraphLocked()
 		r.stateEpoch++
+		bossFX := "attack"
+		bossActSummary := fmt.Sprintf("「%s」施展重劈压阵！", r.Boss.Def.Name)
+		if parryNote != "" {
+			bossFX = "shield"
+			bossActSummary = parryNote
+		} else if r.Boss.LastTelegraphKind == "boss_heal" {
+			bossFX = "heal"
+			bossActSummary = fmt.Sprintf("「%s」运元回春并释放群攻！", r.Boss.Def.Name)
+		}
+		r.LastAITurnSteps = []protocol.AITurnStepView{
+			{ActorName: r.Boss.Def.Name, Action: "boss_act", Summary: bossActSummary, FXKey: bossFX, DelayMs: 480},
+			{ActorName: r.Boss.Def.Name, Action: "telegraph", Summary: r.Boss.Intent, FXKey: "turn", DelayMs: 450},
+		}
 		if r.TurnNumber == 2 || r.TurnNumber == 4 {
 			r.triggerAdventureLocked()
 		}

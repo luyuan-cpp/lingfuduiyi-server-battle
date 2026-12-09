@@ -130,6 +130,16 @@ type AdventureOption struct {
 	Desc     string `json:"desc"`
 }
 
+// AITurnStepView carries an ordered, human-paced replay step for the client
+// (so the server stays non-blocking while Unity animates AI thinking & plays).
+type AITurnStepView struct {
+	ActorName string `json:"actor_name"`
+	Action    string `json:"action"` // think, play_card, hero_power, defend_guard, attack, boss_act, telegraph, banter
+	Summary   string `json:"summary"`
+	FXKey     string `json:"fx_key"`
+	DelayMs   int    `json:"delay_ms"`
+}
+
 type BattleSnapshot struct {
 	Type                  string             `json:"type"` // state_snapshot, event, error
 	RoomID                string             `json:"room_id"`
@@ -159,6 +169,7 @@ type BattleSnapshot struct {
 	AdventureActive       bool               `json:"adventure_active"`
 	AdventureRerolls      int                `json:"adventure_rerolls"`
 	AdventureOptions      []AdventureOption  `json:"adventure_options"`
+	AITurnSteps           []AITurnStepView   `json:"ai_turn_steps"`
 	Boss                  *BossView          `json:"boss,omitempty"`
 	Players               []PlayerBattleView `json:"players"`
 	CombatBonus           int                `json:"combat_bonus"`
