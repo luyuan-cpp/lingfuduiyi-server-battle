@@ -121,6 +121,11 @@ type BattleRoom struct {
 	SharedFXSkin          string
 	TriggeredFinisherID   string
 	LastCelebrationBanner string
+	LastFXKey             string
+	TowerFloor            int
+	TowerRunID            int
+	TowerWeekBucket       int
+	TowerSigilIDs         []string
 	LastSpellEffect       string
 	LastSpellValue        int
 	SettleCallback        string
@@ -207,9 +212,14 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		WeeklyAffixName:   req.WeeklyAffixName,
 		SharedBoardTheme:  req.SharedBoardTheme,
 		SharedFXSkin:      req.SharedFXSkin,
+		TowerFloor:        req.TowerFloor,
+		TowerRunID:        req.TowerRunID,
+		TowerWeekBucket:   req.TowerWeekBucket,
+		TowerSigilIDs:     append([]string(nil), req.TowerSigilIDs...),
 		SettleCallback:    req.SettleCallbackURL,
 		TurnNumber:        1,
 		AdventureRerolls:  1,
+		LastFXKey:         "turn",
 		rng:               rand.New(rand.NewSource(seed)),
 	}
 	if mode == "stance_shift" {
@@ -223,7 +233,7 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		}
 		opening := 3
 		giveCoin := false
-		if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" {
+		if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" || mode == "wuxing_tower" {
 			opening = 4
 			giveCoin = true
 		} else if idx > 0 {
@@ -258,19 +268,39 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		r.Players = append(r.Players, ai)
 	}
 
-	if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" {
+	if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" || mode == "wuxing_tower" {
 		bDef, ok := BossByID[req.BossID]
 		if !ok {
 			bDef = AllBosses[0]
 		}
 		nHumans := len(r.Players)
 		scaledHP := bDef.BaseHP + (nHumans-1)*bDef.HPPerExtraPlayer
+		scaledAtk := bDef.BaseAtk
+		scaledShield := nHumans * 2
+		if mode == "wuxing_tower" {
+			floor := r.TowerFloor
+			if floor < 1 {
+				floor = 1
+			}
+			// Floor 1 starts crisp at 75% HP; +10% per floor up to 165% at Floor 10 (+1 Atk on floors 5..10)
+			scaledHP = (bDef.BaseHP * (65 + floor*10)) / 100
+			if scaledHP < 14 {
+				scaledHP = 14
+			}
+			if floor >= 5 {
+				scaledAtk++
+			}
+			if floor == 10 {
+				scaledAtk++
+			}
+			scaledShield = floor
+		}
 		r.Boss = &BossState{
 			Def:     bDef,
 			HP:      scaledHP,
 			MaxHP:   scaledHP,
-			Shield:  nHumans * 2,
-			BaseAtk: bDef.BaseAtk,
+			Shield:  scaledShield,
+			BaseAtk: scaledAtk,
 		}
 		if mode == "escort_rescue" {
 			r.Boss.EscortAlive = true
@@ -333,6 +363,18 @@ func (r *BattleRoom) initPlayerState(cp protocol.CreateRoomPlayer, isAI bool) *P
 	return ps
 }
 
+func (r *BattleRoom) hasTowerSigilLocked(id string) bool {
+	if r.Mode != "wuxing_tower" {
+		return false
+	}
+	for _, s := range r.TowerSigilIDs {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *BattleRoom) applyOpeningSealsAndFormationsLocked() {
 	for _, p := range r.Players {
 		if p.SealID == "seal_ward" {
@@ -350,6 +392,28 @@ func (r *BattleRoom) applyOpeningSealsAndFormationsLocked() {
 		}
 		if form == "form_water" {
 			r.drawOneLocked(p)
+		}
+		// Run-only 《五行幻境》 Tower sigils (cleared outside tower!)
+		if r.hasTowerSigilLocked("sigil_metal_3") {
+			p.RelicAttack = 2
+			p.RelicDurability = 2
+		}
+		if r.hasTowerSigilLocked("sigil_water_2") {
+			r.drawOneLocked(p)
+			p.Armor += 2
+		}
+		if r.hasTowerSigilLocked("sigil_water_3") {
+			r.drawOneLocked(p)
+			r.drawOneLocked(p)
+		}
+		if r.hasTowerSigilLocked("sigil_earth_1") {
+			p.Armor += 4
+		}
+		if r.hasTowerSigilLocked("sigil_earth_2") {
+			p.Armor += 6
+		}
+		if r.hasTowerSigilLocked("sigil_earth_3") {
+			p.Armor += 10
 		}
 	}
 }
@@ -490,10 +554,14 @@ func (r *BattleRoom) buildSettlementLocked() protocol.SettlementPayload {
 		})
 	}
 	return protocol.SettlementPayload{
-		RoomID:      r.RoomID,
-		Mode:        r.Mode,
-		PlayerCount: len(sp),
-		Players:     sp,
+		RoomID:          r.RoomID,
+		Mode:            r.Mode,
+		PlayerCount:     len(sp),
+		Turns:           r.TurnNumber,
+		TowerFloor:      r.TowerFloor,
+		TowerRunID:      r.TowerRunID,
+		TowerWeekBucket: r.TowerWeekBucket,
+		Players:         sp,
 	}
 }
 
@@ -589,6 +657,10 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 	if banned == nil {
 		banned = []string{}
 	}
+	sigils := append([]string(nil), r.TowerSigilIDs...)
+	if sigils == nil {
+		sigils = []string{}
+	}
 	return protocol.BattleSnapshot{
 		Type:                  "state_snapshot",
 		RoomID:                r.RoomID,
@@ -605,6 +677,9 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 		SharedFXSkin:          r.SharedFXSkin,
 		TriggeredFinisherID:   r.TriggeredFinisherID,
 		LastCelebrationBanner: r.LastCelebrationBanner,
+		LastFXKey:             r.LastFXKey,
+		TowerFloor:            r.TowerFloor,
+		TowerSigilIDs:         sigils,
 		WeeklyAffixName:       r.WeeklyAffixName,
 		TurnNumber:            r.TurnNumber,
 		ActivePlayerID:        activeID,
@@ -708,12 +783,14 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 	if act.Type == "send_firework" {
 		ps.FireworksUsed++
 		r.FireworkCount++
+		r.LastFXKey = "reward"
 		r.LastEvent = fmt.Sprintf("%s 燃放了新春招财烟花！（纯视觉同乐，0战斗数值）", ps.Nickname)
 		return false, nil
 	}
 	if act.Type == "trigger_celebration" {
 		ps.FireworksUsed++
 		r.FireworkCount++
+		r.LastFXKey = "reward"
 		banner := "金元宝红包雨从天而降，全桌道友同乐！（0战斗数值）"
 		if act.CelebrationID == "celebrate_spring_tea" {
 			banner = "仙茶清香满桌，全队共饮贺岁！（0战斗数值）"
@@ -812,12 +889,16 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 			for _, p := range r.Players {
 				p.MaxMana = 1
 				p.Mana = 1
+				if r.hasTowerSigilLocked("sigil_water_1") || r.hasTowerSigilLocked("sigil_water_3") {
+					p.Mana++
+				}
 				p.TurnEnded = false
 				p.HeroPowerUsed = false
 				if r.WeeklyAffixID == "affix_water_flow" {
 					r.drawOneLocked(p)
 				}
 			}
+			r.LastFXKey = "turn"
 			r.LastEvent = "全体换牌完成，正式开弈！第 1 回合开始。"
 		} else {
 			r.LastEvent = fmt.Sprintf("%s 已完成换牌，等待队友确认。", ps.Nickname)
@@ -873,8 +954,13 @@ func (r *BattleRoom) defendGuardLocked(ps *PlayerState) error {
 	}
 	ps.Mana--
 	ps.GuardActive = true
-	ps.Armor += 4
-	r.LastEvent = fmt.Sprintf("%s 运起「化劲守势」（+4护甲，若接下首领点名重劈将触发破绽！）。", ps.Nickname)
+	armorGain := 4
+	if r.hasTowerSigilLocked("sigil_earth_2") {
+		armorGain += 2
+	}
+	ps.Armor += armorGain
+	r.LastFXKey = "shield"
+	r.LastEvent = fmt.Sprintf("%s 运起「化劲守势」（+%d护甲，若接下首领点名重劈将触发破绽！）。", ps.Nickname, armorGain)
 	return nil
 }
 
@@ -911,6 +997,30 @@ func (r *BattleRoom) computeDamageModsLocked(src *PlayerState, raw int, isSpell 
 		if src.SealID == "seal_pierce" && (r.Boss.Shield > 0 || r.Boss.Exposed) {
 			dmg += 2
 		}
+		// Run-only Tower sigil damage modifiers
+		if r.hasTowerSigilLocked("sigil_metal_1") {
+			dmg++
+		}
+		if r.hasTowerSigilLocked("sigil_metal_2") && (r.Boss.Shield > 0 || r.Boss.Exposed) {
+			dmg += 2
+		}
+		if r.hasTowerSigilLocked("sigil_metal_3") {
+			dmg += 2
+		}
+		if r.hasTowerSigilLocked("sigil_wood_2") && !isSpell {
+			dmg++
+		}
+		if isSpell {
+			if r.hasTowerSigilLocked("sigil_fire_1") {
+				dmg++
+			}
+			if r.hasTowerSigilLocked("sigil_fire_2") {
+				dmg += 2
+			}
+			if r.hasTowerSigilLocked("sigil_fire_3") {
+				dmg += 3
+			}
+		}
 	} else {
 		opp := r.findOpponentLocked(src.PlayerID, "")
 		if opp != nil && formationCounters(src.FormationID, opp.FormationID) {
@@ -946,6 +1056,7 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 	switch card.Def.Type {
 	case "minion":
 		ps.Board = append(ps.Board, card)
+		r.LastFXKey = "play_minion"
 		r.LastEvent = fmt.Sprintf("%s 召唤灵侍「%s」(%d/%d) %s", ps.Nickname, card.Def.Name, card.Attack, card.Health, card.Def.VoiceLine)
 		switch card.Def.Effect {
 		case "battlecry_draw":
@@ -954,12 +1065,14 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 			}
 		case "battlecry_heal":
 			r.healPlayerLocked(ps, card.Def.EffectValue)
+			r.LastFXKey = "heal"
 		case "battlecry_damage":
 			r.dealDamageToTargetLocked(ps, targetID, r.computeDamageModsLocked(ps, card.Def.EffectValue, true))
 		case "battlecry_summon":
 			if len(ps.Board) < MaxBoardMinions && card.Def.SummonToken != "" {
 				if tDef, ok := CardByID[card.Def.SummonToken]; ok {
 					ps.Board = append(ps.Board, r.newInstLocked(tDef))
+					r.LastFXKey = "summon"
 				}
 			}
 		}
@@ -986,15 +1099,24 @@ func (r *BattleRoom) playCardLocked(ps *PlayerState, instID, targetID string) er
 		}
 		ps.RelicAttack = card.Attack
 		ps.RelicDurability = dur
+		r.LastFXKey = "buff"
 		r.LastEvent = fmt.Sprintf("%s 装备法器「%s」(%d攻/%d耐久) %s", ps.Nickname, card.Def.Name, ps.RelicAttack, ps.RelicDurability, card.Def.VoiceLine)
 	}
 	return nil
 }
 
 func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string, val int, targetID string) {
+	factionFX := "spell_talisman"
+	switch ps.Hero.Faction {
+	case "f01":
+		factionFX = "spell_sword"
+	case "f03":
+		factionFX = "spell_alchemy"
+	}
 	switch eff {
 	case "temp_mana":
 		ps.Mana += val
+		r.LastFXKey = "resource"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，获得 %d 点临时灵气。", ps.Nickname, name, val)
 	case "copy_last_spell":
 		// Xuanming A41 玄镜映法 archetype!
@@ -1003,6 +1125,7 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 		} else {
 			dmg := r.computeDamageModsLocked(ps, val, true)
 			r.dealDamageToTargetLocked(ps, targetID, dmg)
+			r.LastFXKey = factionFX
 			r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点映法伤害。", ps.Nickname, name, dmg)
 		}
 	case "rebirth_blessing":
@@ -1017,6 +1140,7 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 			r.healPlayerLocked(ps, val)
 			ps.Armor += 3
 		}
+		r.LastFXKey = "heal"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，全队恢复 %d 元气并获 3 点回生护甲。", ps.Nickname, name, val)
 	case "shield_break":
 		if r.Boss != nil {
@@ -1025,14 +1149,17 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 		}
 		dmg := r.computeDamageModsLocked(ps, val, true)
 		r.dealDamageToTargetLocked(ps, targetID, dmg)
+		r.LastFXKey = "debuff"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，击碎护盾并压制回春，造成 %d 伤！", ps.Nickname, name, dmg)
 	case "damage":
 		dmg := r.computeDamageModsLocked(ps, val, true)
 		r.dealDamageToTargetLocked(ps, targetID, dmg)
+		r.LastFXKey = factionFX
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点法术伤害。", ps.Nickname, name, dmg)
 	case "aoe_damage":
 		dmg := r.computeDamageModsLocked(ps, val, true)
 		r.dealAoEDamageLocked(ps, dmg)
+		r.LastFXKey = factionFX
 		r.LastEvent = fmt.Sprintf("%s 施放群体法术「%s」，造成 %d 点伤害。", ps.Nickname, name, dmg)
 	case "heal_team":
 		if r.Boss != nil {
@@ -1044,15 +1171,18 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 		} else {
 			r.healPlayerLocked(ps, val)
 		}
+		r.LastFXKey = "heal"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，恢复 %d 点元气。", ps.Nickname, name, val)
 	case "armor_and_draw":
 		ps.Armor += val
 		r.drawOneLocked(ps)
+		r.LastFXKey = "shield"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，获得 %d 点护甲并抽1张牌。", ps.Nickname, name, val)
 	case "draw":
 		for i := 0; i < val; i++ {
 			r.drawOneLocked(ps)
 		}
+		r.LastFXKey = "draw"
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，抽取 %d 张灵符。", ps.Nickname, name, val)
 	}
 }
@@ -1066,6 +1196,7 @@ func (r *BattleRoom) useHeroPowerLocked(ps *PlayerState, targetID string) error 
 	}
 	ps.Mana -= ps.Hero.HeroPowerCost
 	ps.HeroPowerUsed = true
+	r.LastFXKey = "hero_power"
 	switch ps.Hero.HeroPowerID {
 	case "hp_sword_slash":
 		dmg := r.computeDamageModsLocked(ps, 2, true)
@@ -1103,6 +1234,7 @@ func (r *BattleRoom) attackLocked(ps *PlayerState, attackerID, targetID string) 
 		if ps.RelicDurability == 0 {
 			ps.RelicAttack = 0
 		}
+		r.LastFXKey = "attack"
 		r.LastEvent = fmt.Sprintf("%s 挥动法器发起攻击（%d伤）。", ps.Nickname, dmg)
 		return nil
 	}
@@ -1122,6 +1254,7 @@ func (r *BattleRoom) attackLocked(ps *PlayerState, attackerID, targetID string) 
 	attacker.CanAttack = false
 	dmg := r.computeDamageModsLocked(ps, attacker.Attack, false)
 	r.dealDamageToTargetLocked(ps, targetID, dmg)
+	r.LastFXKey = "attack"
 	r.LastEvent = fmt.Sprintf("%s 指挥「%s」发起攻击（%d伤）。", ps.Nickname, attacker.Def.Name, dmg)
 	return nil
 }
@@ -1416,9 +1549,15 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			p.HeroPowerUsed = false
 			for _, m := range p.Board {
 				m.CanAttack = true
-				if (r.WeeklyAffixID == "affix_wood_bloom" || r.ActiveFormationID == "form_wood") && m.Health < m.MaxHealth {
+				if (r.WeeklyAffixID == "affix_wood_bloom" || r.ActiveFormationID == "form_wood" || r.hasTowerSigilLocked("sigil_wood_3")) && m.Health < m.MaxHealth {
 					m.Health++
 				}
+			}
+			if r.hasTowerSigilLocked("sigil_wood_1") {
+				r.healPlayerLocked(p, 2)
+			}
+			if r.hasTowerSigilLocked("sigil_wood_3") {
+				r.healPlayerLocked(p, 3)
 			}
 			if r.WuxingSynergyTurn {
 				r.healPlayerLocked(p, 2)
@@ -1429,6 +1568,7 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 		if r.TurnNumber == 2 || r.TurnNumber == 4 {
 			r.triggerAdventureLocked()
 		}
+		r.LastFXKey = "turn"
 		r.LastEvent = fmt.Sprintf("进入第 %d 回合！%s %s", r.TurnNumber, parryNote, r.Boss.Intent)
 		return
 	}
@@ -1508,12 +1648,14 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 		if r.Mode == "escort_rescue" && !r.Boss.EscortAlive {
 			r.Phase = "finished"
 			r.WinnerTeam = "boss"
+			r.LastFXKey = "defeat"
 			r.LastEvent = "被诅咒的回春护卫已阵亡，护卫救援失败！（请避免无差别群攻误伤护卫）"
 			return
 		}
 		if r.Boss.HP <= 0 {
 			r.Phase = "finished"
 			r.WinnerTeam = "players"
+			r.LastFXKey = "victory"
 			finNote := ""
 			if r.TriggeredFinisherID != "" {
 				finNote = " [触发终结演出:" + r.TriggeredFinisherID + "]"
@@ -1531,6 +1673,7 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 		if !anyAlive {
 			r.Phase = "finished"
 			r.WinnerTeam = "boss"
+			r.LastFXKey = "defeat"
 			r.LastEvent = "全队元气耗尽，挑战暂败。"
 		}
 		return
@@ -1545,9 +1688,11 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 		r.Phase = "finished"
 		if len(alive) == 1 {
 			r.WinnerTeam = alive[0].PlayerID
+			r.LastFXKey = "victory"
 			r.LastEvent = fmt.Sprintf("对弈结束！%s 夺得本局胜果！", alive[0].Nickname)
 		} else {
 			r.WinnerTeam = "draw"
+			r.LastFXKey = "defeat"
 			r.LastEvent = "双方元气同尽，握手言和。"
 		}
 	}

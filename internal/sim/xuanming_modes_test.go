@@ -137,3 +137,57 @@ func TestFairRotationModesStanceShiftAndEscortRescue(t *testing.T) {
 			sw.Phase, sw.WinnerTeam, sw.Boss.EscortAlive, sw.TriggeredFinisherID)
 	}
 }
+
+func TestWuxingTowerSigilsScalingAndFXHooks(t *testing.T) {
+	p1 := protocol.CreateRoomPlayer{
+		PlayerID: "p1", Nickname: "幻境试炼者", HeroID: "hero-01", Faction: "f01",
+		SealID: "seal_pierce", FormationID: "form_metal", DeckCardIDs: StarterDecks["f01"],
+	}
+	f1, err := NewBattleRoom(protocol.CreateRoomRequest{
+		RoomID: "rm_tw_1", Mode: "wuxing_tower", BossID: "enemy-01",
+		TowerFloor: 1, TowerRunID: 7, TowerWeekBucket: 9,
+		TowerSigilIDs: []string{"sigil_earth_3", "sigil_water_1", "sigil_fire_3"},
+		Players:       []protocol.CreateRoomPlayer{p1},
+	}, 42)
+	if err != nil {
+		t.Fatalf("tower f1 NewBattleRoom: %v", err)
+	}
+	f10, _ := NewBattleRoom(protocol.CreateRoomRequest{
+		RoomID: "rm_tw_10", Mode: "wuxing_tower", BossID: "enemy-01",
+		TowerFloor: 10, TowerRunID: 7, TowerWeekBucket: 9,
+		Players: []protocol.CreateRoomPlayer{p1},
+	}, 42)
+	if f10.Boss.MaxHP <= f1.Boss.MaxHP || f10.Boss.BaseAtk <= f1.Boss.BaseAtk {
+		t.Fatalf("floor 10 boss must scale stronger than floor 1: f1=(%d,%d) f10=(%d,%d)",
+			f1.Boss.MaxHP, f1.Boss.BaseAtk, f10.Boss.MaxHP, f10.Boss.BaseAtk)
+	}
+	if _, err := f1.ApplyAction("p1", protocol.ClientAction{Type: "mulligan"}); err != nil {
+		t.Fatalf("mulligan: %v", err)
+	}
+	s1 := f1.SnapshotFor("p1")
+	if s1.Players[0].Armor < 10 || s1.Players[0].Mana < 2 || s1.TowerFloor != 1 || s1.LastFXKey != "turn" {
+		t.Fatalf("expected sigil_earth_3 (+10 armor) + sigil_water_1 (+1 mana) + fx=turn, got armor=%d mana=%d fx=%s",
+			s1.Players[0].Armor, s1.Players[0].Mana, s1.LastFXKey)
+	}
+	// Defend guard emits shield FX
+	if _, err := f1.ApplyAction("p1", protocol.ClientAction{Type: "defend_guard"}); err != nil {
+		t.Fatalf("defend_guard: %v", err)
+	}
+	if fx := f1.SnapshotFor("p1").LastFXKey; fx != "shield" {
+		t.Fatalf("expected defend_guard LastFXKey=shield, got %s", fx)
+	}
+	// Trigger defeat of boss -> victory FX + Tower echo in settlement
+	f1.mu.Lock()
+	f1.Boss.Shield = 0
+	f1.Boss.HP = 1
+	f1.dealDamageToTargetLocked(f1.Players[0], "boss", 4)
+	f1.evaluateVictoryLocked()
+	f1.mu.Unlock()
+	if fx := f1.SnapshotFor("p1").LastFXKey; fx != "victory" {
+		t.Fatalf("expected victory FX, got %s", fx)
+	}
+	settle, ok := f1.MarkSettledIfPending()
+	if !ok || settle.TowerFloor != 1 || settle.TowerRunID != 7 || settle.TowerWeekBucket != 9 || settle.Turns < 1 {
+		t.Fatalf("expected tower settlement echo, got ok=%v %+v", ok, settle)
+	}
+}

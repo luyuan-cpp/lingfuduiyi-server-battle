@@ -25,6 +25,10 @@ type CreateRoomRequest struct {
 	HostFormationID   string             `json:"host_formation_id"`
 	EnablePrep        bool               `json:"enable_prep"`
 	BanSlots          int                `json:"ban_slots"` // 0..3
+	TowerFloor        int                `json:"tower_floor"`
+	TowerRunID        int                `json:"tower_run_id"`
+	TowerWeekBucket   int                `json:"tower_week_bucket"`
+	TowerSigilIDs     []string           `json:"tower_sigil_ids"`
 	WeeklyAffixID     string             `json:"weekly_affix_id"`
 	WeeklyAffixName   string             `json:"weekly_affix_name"`
 	SharedBoardTheme  string             `json:"shared_board_theme"`
@@ -142,6 +146,9 @@ type BattleSnapshot struct {
 	SharedFXSkin          string             `json:"shared_fx_skin"`
 	TriggeredFinisherID   string             `json:"triggered_finisher_id"`
 	LastCelebrationBanner string             `json:"last_celebration_banner"`
+	LastFXKey             string             `json:"last_fx_key"`
+	TowerFloor            int                `json:"tower_floor"`
+	TowerSigilIDs         []string           `json:"tower_sigil_ids"`
 	WeeklyAffixName       string             `json:"weekly_affix_name"`
 	TurnNumber            int                `json:"turn_number"`
 	ActivePlayerID        string             `json:"active_player_id"`
@@ -166,8 +173,12 @@ type SettlementPlayer struct {
 }
 
 type SettlementPayload struct {
-	RoomID      string             `json:"room_id"`
-	Mode        string             `json:"mode"`
-	PlayerCount int                `json:"player_count"`
-	Players     []SettlementPlayer `json:"players"`
+	RoomID          string             `json:"room_id"`
+	Mode            string             `json:"mode"`
+	PlayerCount     int                `json:"player_count"`
+	Turns           int                `json:"turns"`
+	TowerFloor      int                `json:"tower_floor"`
+	TowerRunID      int                `json:"tower_run_id"`
+	TowerWeekBucket int                `json:"tower_week_bucket"`
+	Players         []SettlementPlayer `json:"players"`
 }
