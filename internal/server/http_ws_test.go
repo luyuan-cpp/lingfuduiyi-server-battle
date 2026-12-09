@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -115,5 +116,89 @@ func TestWSAuthReconnectAndSignedSettlementCallback(t *testing.T) {
 	}
 	if settled.Load() != 1 {
 		t.Fatalf("expected exactly 1 signed settlement callback, got %d", settled.Load())
+	}
+}
+
+type stubAdvisor struct {
+	calledCh chan sim.AdviceRequest
+	banter   string
+}
+
+func (a *stubAdvisor) Advise(_ context.Context, req sim.AdviceRequest) (sim.TacticalAdvice, error) {
+	select {
+	case a.calledCh <- req:
+	default:
+	}
+	return sim.TacticalAdvice{
+		Epoch:      req.Epoch,
+		TurnNumber: req.TurnNumber,
+		Bias:       "aggressive",
+		Banter:     a.banter,
+		Source:     "llm",
+	}, nil
+}
+
+func TestWSAsyncLLMPrefetchNonBlocking(t *testing.T) {
+	secret := "battle-test-secret-0123456789abcd"
+	adv := &stubAdvisor{
+		calledCh: make(chan sim.AdviceRequest, 4),
+		banter:   "太虚洞微，看我破你阵脚！",
+	}
+	bSrv := New(Config{SharedSecret: secret, LLMAdvisor: adv})
+	defer bSrv.Close()
+	ts := httptest.NewServer(bSrv.Handler())
+	defer ts.Close()
+
+	reqBody, _ := json.Marshal(protocol.CreateRoomRequest{
+		RoomID:  "rm_ws_llm",
+		Mode:    "coop_raid",
+		BoardID: "board-06",
+		BossID:  "enemy-06",
+		Players: []protocol.CreateRoomPlayer{
+			{PlayerID: "p1", Nickname: "沈青岚", HeroID: "hero-01", Faction: "f01", DeckCardIDs: sim.StarterDecks["f01"], BattleToken: "bt_llm_1"},
+		},
+	})
+	hreq, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(reqBody))
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("X-LF-Signature", signBytes(secret, reqBody))
+	resp, err := http.DefaultClient.Do(hreq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create room failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	wsBase := strings.Replace(ts.URL, "http://", "ws://", 1)
+	c1, err := ws.Dial(wsBase + "/ws/battle?room_id=rm_ws_llm&player_id=p1&token=bt_llm_1")
+	if err != nil {
+		t.Fatalf("dial p1: %v", err)
+	}
+	defer c1.Close()
+
+	// Initial mulligan snapshot
+	_, _, _ = c1.ReadMessage()
+	// Complete mulligan -> triggers async Slow-Brain prefetch for Turn 1 epoch!
+	_ = c1.WriteText([]byte(`{"type":"mulligan","replace_indices":[]}`))
+	_, _, _ = c1.ReadMessage()
+
+	select {
+	case r := <-adv.calledCh:
+		if r.Epoch != 1 || r.Role != "boss" {
+			t.Fatalf("unexpected prefetch request: %+v", r)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected async LLM prefetch to run after entering battle")
+	}
+
+	// Wait briefly for goroutine SubmitTacticalAdvice, then end turn -> Turn 2 boss intent reflects LLM banter!
+	time.Sleep(40 * time.Millisecond)
+	_ = c1.WriteText([]byte(`{"type":"end_turn"}`))
+	_, rawSnap2, err := c1.ReadMessage()
+	if err != nil {
+		t.Fatalf("read turn 2 snap: %v", err)
+	}
+	var snap2 protocol.BattleSnapshot
+	_ = json.Unmarshal(rawSnap2, &snap2)
+	if !strings.Contains(snap2.Boss.Intent, adv.banter) {
+		t.Fatalf("expected Turn 2 boss intent to apply prefetched LLM banter, got: %s", snap2.Boss.Intent)
 	}
 }

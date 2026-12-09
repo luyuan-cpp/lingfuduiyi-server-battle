@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/server"
+	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/sim"
 )
 
 func envOr(k, def string) string {
@@ -27,7 +29,20 @@ func main() {
 		log.Fatalf("LF_ENV=production refuses weak/default LF_SHARED_SECRET")
 	}
 
-	bSrv := server.New(server.Config{SharedSecret: secret})
+	var llmAdvisor sim.LLMAdvisor
+	if llmEndpoint := strings.TrimSpace(os.Getenv("LF_LLM_ENDPOINT")); llmEndpoint != "" {
+		timeoutMs, _ := strconv.Atoi(envOr("LF_LLM_TIMEOUT_MS", "900"))
+		llmModel := envOr("LF_LLM_MODEL", "qwen2.5:3b")
+		llmAdvisor = sim.NewOpenAICompatAdvisor(sim.OpenAICompatConfig{
+			Endpoint: llmEndpoint,
+			Model:    llmModel,
+			APIKey:   strings.TrimSpace(os.Getenv("LF_LLM_API_KEY")),
+			Timeout:  time.Duration(timeoutMs) * time.Millisecond,
+		})
+		log.Printf("lf-battle async slow-brain LLM advisor enabled (model=%s, timeout=%dms, fallback=fast-brain)", llmModel, timeoutMs)
+	}
+
+	bSrv := server.New(server.Config{SharedSecret: secret, LLMAdvisor: llmAdvisor})
 	addr := envOr("LF_BATTLE_ADDR", ":19400")
 	httpSrv := &http.Server{
 		Addr:              addr,

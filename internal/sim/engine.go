@@ -87,20 +87,24 @@ type PlayerState struct {
 }
 
 type BossState struct {
-	Def               BossDef
-	HP                int
-	MaxHP             int
-	Shield            int
-	BaseAtk           int
-	Intent            string
-	TelegraphKind     string
-	TelegraphTargetID string
-	Exposed           bool
-	HealSuppressed    bool
-	EscortAlive       bool
-	EscortHP          int
-	EscortMaxHP       int
-	Minions           []*CardInstance
+	Def                BossDef
+	HP                 int
+	MaxHP              int
+	Shield             int
+	BaseAtk            int
+	Intent             string
+	TelegraphKind      string
+	TelegraphTargetID  string
+	Exposed            bool
+	HealSuppressed     bool
+	EscortAlive        bool
+	EscortHP           int
+	EscortMaxHP        int
+	Minions            []*CardInstance
+	LastTelegraphKind  string
+	ConsecutiveCleaves int
+	LastParriedByID    string
+	LastHealSuppressed bool
 }
 
 type BattleRoom struct {
@@ -142,6 +146,10 @@ type BattleRoom struct {
 	nextInstSeq           int
 	rng                   *rand.Rand
 	settledSent           bool
+	aiPersona             string
+	stateEpoch            uint64
+	lastPrefetchedEpoch   uint64
+	pendingAdvice         *TacticalAdvice
 }
 
 func isValidSeal(id string) bool {
@@ -250,14 +258,16 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 	}
 
 	if (mode == "duel_pvp" || mode == "stance_shift") && len(r.Players) == 1 && req.FillAIOpponent {
+		prof := pickSparringProfile(r.rng)
+		r.aiPersona = prof.Persona
 		ai := r.initPlayerState(protocol.CreateRoomPlayer{
 			PlayerID:    "ai_sparring_daoist",
-			Nickname:    "云台切磋道友(AI)",
-			HeroID:      "hero-02",
-			Faction:     "f02",
-			SealID:      "seal_ward",
-			FormationID: "form_earth",
-			DeckCardIDs: StarterDecks["f02"],
+			Nickname:    prof.Nickname,
+			HeroID:      prof.HeroID,
+			Faction:     prof.Faction,
+			SealID:      prof.SealID,
+			FormationID: prof.FormationID,
+			DeckCardIDs: prof.DeckIDs,
 		}, true)
 		ai.PrepLocked = true
 		ai.MulliganDone = true
@@ -419,29 +429,7 @@ func (r *BattleRoom) applyOpeningSealsAndFormationsLocked() {
 }
 
 func (r *BattleRoom) setBossTelegraphLocked() {
-	if r.Boss == nil {
-		return
-	}
-	// Xuanming-style 1-turn ahead explicit boss telegraphing so squad can guard/parry!
-	alive := make([]*PlayerState, 0, len(r.Players))
-	for _, p := range r.Players {
-		if p.Alive {
-			alive = append(alive, p)
-		}
-	}
-	if len(alive) == 0 {
-		return
-	}
-	if r.TurnNumber%2 == 1 {
-		target := alive[(r.TurnNumber-1)%len(alive)]
-		r.Boss.TelegraphKind = "heavy_cleave"
-		r.Boss.TelegraphTargetID = target.PlayerID
-		r.Boss.Intent = fmt.Sprintf("下回合重劈点名「%s」（%d伤，化劲守势可减半并触发破绽！）", target.Nickname, r.Boss.BaseAtk*2)
-	} else {
-		r.Boss.TelegraphKind = "boss_heal"
-		r.Boss.TelegraphTargetID = ""
-		r.Boss.Intent = fmt.Sprintf("下回合蓄力回春（+4血，并群攻 %d 伤；可用破盾/断脉压制）", r.Boss.BaseAtk)
-	}
+	r.chooseBossTelegraphLocked()
 }
 
 func (r *BattleRoom) newInstLocked(def CardDef) *CardInstance {
@@ -886,6 +874,7 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 			r.Phase = "battle"
 			r.TurnNumber = 1
 			r.ActiveIdx = 0
+			r.stateEpoch++
 			for _, p := range r.Players {
 				p.MaxMana = 1
 				p.Mana = 1
@@ -1489,19 +1478,27 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 		// Resolve telegraphed Boss action (heavy_cleave parry triggers Exposed!)
 		parryNote := ""
 		r.Boss.Exposed = false
+		r.Boss.LastTelegraphKind = r.Boss.TelegraphKind
 		if r.Boss.HP > 0 {
 			if r.Boss.TelegraphKind == "heavy_cleave" && r.Boss.TelegraphTargetID != "" {
+				r.Boss.ConsecutiveCleaves++
+				r.Boss.LastHealSuppressed = false
 				tgt := r.findPlayerLocked(r.Boss.TelegraphTargetID)
 				if tgt != nil && tgt.Alive {
 					cleaveDmg := r.Boss.BaseAtk * 2
 					if tgt.GuardActive {
 						cleaveDmg = cleaveDmg / 2
 						r.Boss.Exposed = true
+						r.Boss.LastParriedByID = tgt.PlayerID
 						parryNote = fmt.Sprintf("「%s」化劲成功化解重劈，首领露出破绽(+25%%易伤)！", tgt.Nickname)
+					} else {
+						r.Boss.LastParriedByID = ""
 					}
 					r.damagePlayerLocked(tgt, cleaveDmg)
 				}
 			} else {
+				r.Boss.ConsecutiveCleaves = 0
+				r.Boss.LastHealSuppressed = r.Boss.HealSuppressed
 				if !r.Boss.HealSuppressed {
 					r.Boss.HP += 4
 					if r.Boss.HP > r.Boss.MaxHP {
@@ -1530,6 +1527,7 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			if r.WeeklyAffixID == "affix_metal_sharp" && r.TurnNumber%3 == 0 {
 				r.Boss.Shield += 2
 			}
+			r.applyBossAdaptiveExtrasLocked()
 		}
 		r.TurnNumber++
 		r.WuxingSynergyTurn = (r.TurnNumber%3 == 0)
@@ -1565,6 +1563,7 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			r.drawOneLocked(p)
 		}
 		r.setBossTelegraphLocked()
+		r.stateEpoch++
 		if r.TurnNumber == 2 || r.TurnNumber == 4 {
 			r.triggerAdventureLocked()
 		}
@@ -1587,7 +1586,7 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 				r.WuxingSynergyTurn = (r.TurnNumber%3 == 0)
 				if r.Mode == "stance_shift" {
 					// Flip every 2 turns: T1-2 minion_stance, T3-4 spell_stance, T5-6 minion_stance...
-					if ((r.TurnNumber - 1) / 2)%2 == 0 {
+					if ((r.TurnNumber-1)/2)%2 == 0 {
 						r.CurrentStance = "minion_stance"
 					} else {
 						r.CurrentStance = "spell_stance"
@@ -1616,26 +1615,11 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 			r.LastEvent = fmt.Sprintf("轮到 %s 行动（第 %d 回合，灵气 %d%s）。", cur.Nickname, r.TurnNumber, cur.Mana, stanceNote)
 			if cur.IsAI {
 				r.runAITurnLocked(cur)
+			} else {
+				r.stateEpoch++
 			}
 			return
 		}
-	}
-}
-
-func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
-	for _, c := range append([]*CardInstance(nil), ai.Hand...) {
-		if c.Def.Cost <= ai.Mana && (c.Def.Type != "minion" || len(ai.Board) < MaxBoardMinions) {
-			_ = r.playCardLocked(ai, c.InstanceID, "")
-		}
-	}
-	for _, m := range ai.Board {
-		if m.CanAttack {
-			_ = r.attackLocked(ai, m.InstanceID, "")
-		}
-	}
-	r.evaluateVictoryLocked()
-	if r.Phase != "finished" {
-		r.advanceSeatTurnLocked()
 	}
 }
 
@@ -1643,17 +1627,22 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 	if r.Phase == "finished" {
 		return
 	}
+	finish := func() {
+		r.Phase = "finished"
+		r.pendingAdvice = nil
+		r.stateEpoch++
+	}
 	if r.Boss != nil {
 		// Escort Rescue failure check: if cursed healer died from reckless AoE/targeting -> immediate defeat!
 		if r.Mode == "escort_rescue" && !r.Boss.EscortAlive {
-			r.Phase = "finished"
+			finish()
 			r.WinnerTeam = "boss"
 			r.LastFXKey = "defeat"
 			r.LastEvent = "被诅咒的回春护卫已阵亡，护卫救援失败！（请避免无差别群攻误伤护卫）"
 			return
 		}
 		if r.Boss.HP <= 0 {
-			r.Phase = "finished"
+			finish()
 			r.WinnerTeam = "players"
 			r.LastFXKey = "victory"
 			finNote := ""
@@ -1671,7 +1660,7 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 			}
 		}
 		if !anyAlive {
-			r.Phase = "finished"
+			finish()
 			r.WinnerTeam = "boss"
 			r.LastFXKey = "defeat"
 			r.LastEvent = "全队元气耗尽，挑战暂败。"
@@ -1685,7 +1674,7 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 		}
 	}
 	if len(alive) <= 1 {
-		r.Phase = "finished"
+		finish()
 		if len(alive) == 1 {
 			r.WinnerTeam = alive[0].PlayerID
 			r.LastFXKey = "victory"

@@ -22,6 +22,7 @@ import (
 type Config struct {
 	SharedSecret string
 	RoomIdleTTL  time.Duration
+	LLMAdvisor   sim.LLMAdvisor // optional async Slow-Brain; nil = pure local Fast Brain
 }
 
 type clientSession struct {
@@ -267,6 +268,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.broadcastSnapshots(mr)
 		if finished {
 			s.dispatchSettlementAsync(mr)
+		} else {
+			s.maybePrefetchAIAdviceAsync(mr)
 		}
 	}
 
@@ -296,6 +299,33 @@ func (s *Server) broadcastSnapshots(mr *managedRoom) {
 			sess.trySend(raw)
 		}
 	}
+}
+
+func (s *Server) maybePrefetchAIAdviceAsync(mr *managedRoom) {
+	if s.cfg.LLMAdvisor == nil {
+		return
+	}
+	req, ok := mr.engine.BuildAdviceRequest()
+	if !ok {
+		return
+	}
+	advisor := s.cfg.LLMAdvisor
+	go func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		adv, err := advisor.Advise(ctx, req)
+		if err != nil {
+			return
+		}
+		mr.engine.SubmitTacticalAdvice(adv)
+	}()
 }
 
 func (s *Server) dispatchSettlementAsync(mr *managedRoom) {
