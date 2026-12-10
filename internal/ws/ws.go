@@ -152,7 +152,11 @@ func (c *Conn) ReadMessage() (int, []byte, error) {
 			}
 			plen = binary.BigEndian.Uint64(b[:])
 		}
-		if plen > 4*1024*1024 {
+		maxFrame := uint64(4 * 1024 * 1024)
+		if !c.isClient {
+			maxFrame = 256 * 1024
+		}
+		if plen > maxFrame {
 			return 0, nil, errors.New("frame too large")
 		}
 		var maskKey [4]byte

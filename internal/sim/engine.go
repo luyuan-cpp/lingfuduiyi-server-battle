@@ -145,6 +145,7 @@ type BattleRoom struct {
 	Boss                  *BossState
 	Players               []*PlayerState
 	nextInstSeq           int
+	Seed                  int64
 	rng                   *rand.Rand
 	settledSent           bool
 	aiPersona             string
@@ -229,6 +230,7 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		TurnNumber:        1,
 		AdventureRerolls:  1,
 		LastFXKey:         "turn",
+		Seed:              seed,
 		rng:               rand.New(rand.NewSource(seed)),
 	}
 	if mode == "stance_shift" {
@@ -761,6 +763,62 @@ func (r *BattleRoom) finalizePrepLocked() {
 	r.LastEvent = fmt.Sprintf("战前变阵亮牌完毕（双边共禁 %d 张牌），进入换牌阶段！", len(r.BannedCardIDs))
 }
 
+func (r *BattleRoom) allPrepLocked() bool {
+	for _, p := range r.Players {
+		if p.Alive && !p.PrepLocked {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *BattleRoom) allMulliganDoneLocked() bool {
+	for _, p := range r.Players {
+		if p.Alive && !p.MulliganDone {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *BattleRoom) startBattleFromMulliganLocked() {
+	r.Phase = "battle"
+	r.TurnNumber = 1
+	r.ActiveIdx = 0
+	for i, p := range r.Players {
+		if p.Alive {
+			r.ActiveIdx = i
+			break
+		}
+	}
+	r.stateEpoch++
+	for idx, p := range r.Players {
+		if !p.Alive {
+			continue
+		}
+		if r.Boss == nil && idx != r.ActiveIdx {
+			p.MaxMana = 0
+			p.Mana = 0
+		} else {
+			p.MaxMana = 1
+			p.Mana = 1
+			if r.hasTowerSigilLocked("sigil_water_1") || r.hasTowerSigilLocked("sigil_water_3") {
+				p.Mana++
+			}
+			if r.Boss == nil && idx == r.ActiveIdx {
+				r.drawOneLocked(p)
+			}
+		}
+		p.TurnEnded = false
+		p.HeroPowerUsed = false
+		if r.WeeklyAffixID == "affix_water_flow" {
+			r.drawOneLocked(p)
+		}
+	}
+	r.LastFXKey = "turn"
+	r.LastEvent = "全体换牌完成，正式开弈！第 1 回合开始。"
+}
+
 func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -798,6 +856,37 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		ps.HP = 0
 		r.LastEvent = fmt.Sprintf("%s 选择了认输退出本局。", ps.Nickname)
 		r.evaluateVictoryLocked()
+		if r.Phase != "finished" {
+			switch r.Phase {
+			case "prep":
+				ps.PrepLocked = true
+				if r.allPrepLocked() {
+					r.finalizePrepLocked()
+				}
+			case "mulligan":
+				ps.MulliganDone = true
+				if r.allMulliganDoneLocked() {
+					r.startBattleFromMulliganLocked()
+				}
+			case "battle":
+				if r.Boss != nil {
+					allAliveEnded := true
+					for _, p := range r.Players {
+						if p.Alive && !p.TurnEnded {
+							allAliveEnded = false
+							break
+						}
+					}
+					if allAliveEnded {
+						r.endTurnLocked(ps)
+						r.evaluateVictoryLocked()
+					}
+				} else if r.ActiveIdx >= 0 && r.ActiveIdx < len(r.Players) && r.Players[r.ActiveIdx].PlayerID == ps.PlayerID {
+					r.advanceSeatTurnLocked()
+					r.evaluateVictoryLocked()
+				}
+			}
+		}
 		return r.Phase == "finished", nil
 	}
 
@@ -836,14 +925,7 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 			return false, nil
 		case "lock_prep":
 			ps.PrepLocked = true
-			allLocked := true
-			for _, p := range r.Players {
-				if !p.PrepLocked {
-					allLocked = false
-					break
-				}
-			}
-			if allLocked {
+			if r.allPrepLocked() {
 				r.finalizePrepLocked()
 			} else {
 				r.LastEvent = fmt.Sprintf("%s 已锁定战前变阵，等待其他道友。", ps.Nickname)
@@ -861,7 +943,12 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		if ps.MulliganDone {
 			return false, nil
 		}
+		replacedIdx := make(map[int]bool, len(act.ReplaceIndices))
 		for _, idx := range act.ReplaceIndices {
+			if replacedIdx[idx] {
+				continue
+			}
+			replacedIdx[idx] = true
 			if idx >= 0 && idx < len(ps.Hand) && ps.Hand[idx].Def.ID != "system-compensation-01" && len(ps.Deck) > 0 {
 				old := ps.Hand[idx]
 				ps.Hand[idx] = ps.Deck[0]
@@ -869,32 +956,8 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 			}
 		}
 		ps.MulliganDone = true
-		allDone := true
-		for _, p := range r.Players {
-			if !p.MulliganDone {
-				allDone = false
-				break
-			}
-		}
-		if allDone {
-			r.Phase = "battle"
-			r.TurnNumber = 1
-			r.ActiveIdx = 0
-			r.stateEpoch++
-			for _, p := range r.Players {
-				p.MaxMana = 1
-				p.Mana = 1
-				if r.hasTowerSigilLocked("sigil_water_1") || r.hasTowerSigilLocked("sigil_water_3") {
-					p.Mana++
-				}
-				p.TurnEnded = false
-				p.HeroPowerUsed = false
-				if r.WeeklyAffixID == "affix_water_flow" {
-					r.drawOneLocked(p)
-				}
-			}
-			r.LastFXKey = "turn"
-			r.LastEvent = "全体换牌完成，正式开弈！第 1 回合开始。"
+		if r.allMulliganDoneLocked() {
+			r.startBattleFromMulliganLocked()
 		} else {
 			r.LastEvent = fmt.Sprintf("%s 已完成换牌，等待队友确认。", ps.Nickname)
 		}
@@ -1145,8 +1208,12 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 		r.LastEvent = fmt.Sprintf("%s 施放「%s」，全队恢复 %d 元气并获 3 点回生护甲。", ps.Nickname, name, val)
 	case "shield_break":
 		if r.Boss != nil {
+			hadShield := r.Boss.Shield > 0
 			r.Boss.Shield = 0
 			r.Boss.HealSuppressed = true
+			if hadShield {
+				r.triggerBossShieldBreakAffixLocked()
+			}
 		}
 		dmg := r.computeDamageModsLocked(ps, val, true)
 		r.dealDamageToTargetLocked(ps, targetID, dmg)
@@ -1274,26 +1341,27 @@ func (r *BattleRoom) dealDamageToTargetLocked(src *PlayerState, targetID string,
 			}
 			return
 		}
-		if len(r.Boss.Minions) > 0 {
-			for i, bm := range r.Boss.Minions {
-				if bm.Def.Taunt || bm.InstanceID == targetID {
-					bm.Health -= dmg
-					src.DamageDealt += dmg
-					if bm.Health <= 0 {
-						r.Boss.Minions = append(r.Boss.Minions[:i], r.Boss.Minions[i+1:]...)
-					}
-					return
-				}
+		if hitIdx := pickBoardTargetLocked(r.Boss.Minions, targetID); hitIdx >= 0 {
+			bm := r.Boss.Minions[hitIdx]
+			bm.Health -= dmg
+			src.DamageDealt += dmg
+			if bm.Health <= 0 {
+				r.Boss.Minions = append(r.Boss.Minions[:hitIdx], r.Boss.Minions[hitIdx+1:]...)
 			}
+			return
 		}
 		src.DamageDealt += dmg
 		if r.Boss.Shield > 0 {
 			if dmg <= r.Boss.Shield {
 				r.Boss.Shield -= dmg
+				if r.Boss.Shield == 0 {
+					r.triggerBossShieldBreakAffixLocked()
+				}
 				return
 			}
 			dmg -= r.Boss.Shield
 			r.Boss.Shield = 0
+			r.triggerBossShieldBreakAffixLocked()
 		}
 		r.Boss.HP -= dmg
 		if r.Boss.HP <= 0 {
@@ -1309,20 +1377,54 @@ func (r *BattleRoom) dealDamageToTargetLocked(src *PlayerState, targetID string,
 	if opp == nil {
 		return
 	}
-	for i, om := range opp.Board {
-		if om.Def.Taunt || om.InstanceID == targetID {
-			om.Health -= dmg
-			src.DamageDealt += dmg
-			if om.Health <= 0 {
-				opp.Board = append(opp.Board[:i], opp.Board[i+1:]...)
-			}
-			return
+	if hitIdx := pickBoardTargetLocked(opp.Board, targetID); hitIdx >= 0 {
+		om := opp.Board[hitIdx]
+		om.Health -= dmg
+		src.DamageDealt += dmg
+		if om.Health <= 0 {
+			opp.Board = append(opp.Board[:hitIdx], opp.Board[hitIdx+1:]...)
 		}
+		return
 	}
 	src.DamageDealt += dmg
 	r.damagePlayerLocked(opp, dmg)
 	if !opp.Alive && src.FinisherID != "" {
 		r.TriggeredFinisherID = src.FinisherID
+	}
+}
+
+// pickBoardTargetLocked enforces Taunt priority before non-Taunt targeting.
+func pickBoardTargetLocked(board []*CardInstance, targetID string) int {
+	if len(board) == 0 {
+		return -1
+	}
+	firstTaunt := -1
+	matchedTarget := -1
+	for i, m := range board {
+		if m.Def.Taunt && firstTaunt < 0 {
+			firstTaunt = i
+		}
+		if m.InstanceID == targetID {
+			matchedTarget = i
+		}
+	}
+	if firstTaunt >= 0 {
+		if matchedTarget >= 0 && board[matchedTarget].Def.Taunt {
+			return matchedTarget
+		}
+		return firstTaunt
+	}
+	return matchedTarget
+}
+
+func (r *BattleRoom) triggerBossShieldBreakAffixLocked() {
+	if r.Boss == nil || r.WeeklyAffixID != "affix_fire_forge" {
+		return
+	}
+	for _, p := range r.Players {
+		if p.Alive {
+			r.damagePlayerLocked(p, 1)
+		}
 	}
 }
 
@@ -1350,6 +1452,15 @@ func (r *BattleRoom) dealAoEDamageLocked(src *PlayerState, dmg int) {
 	}
 	for _, p := range r.Players {
 		if p.PlayerID != src.PlayerID && p.Alive {
+			kept := make([]*CardInstance, 0, len(p.Board))
+			for _, m := range p.Board {
+				m.Health -= dmg
+				src.DamageDealt += dmg
+				if m.Health > 0 {
+					kept = append(kept, m)
+				}
+			}
+			p.Board = kept
 			r.damagePlayerLocked(p, dmg)
 			src.DamageDealt += dmg
 		}
@@ -1631,6 +1742,9 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 			cur.HeroPowerUsed = false
 			for _, m := range cur.Board {
 				m.CanAttack = true
+				if (r.WeeklyAffixID == "affix_wood_bloom" || r.ActiveFormationID == "form_wood") && m.Health < m.MaxHealth {
+					m.Health++
+				}
 			}
 			r.drawOneLocked(cur)
 			stanceNote := ""

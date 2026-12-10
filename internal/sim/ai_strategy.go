@@ -416,16 +416,26 @@ func (r *BattleRoom) aiHasImmediateLethalLocked(ai, opp *PlayerState) bool {
 	}
 	bursts := make([]burst, 0, len(ai.Hand)+1)
 	for _, c := range ai.Hand {
+		eff := c.Def.Effect
+		val := c.Def.EffectValue
+		if c.Def.Type == "spell" && eff == "copy_last_spell" {
+			if r.LastSpellEffect != "" {
+				eff = r.LastSpellEffect
+				val = r.LastSpellValue
+			} else {
+				eff = "damage"
+			}
+		}
 		switch {
-		case c.Def.Type == "spell" && (c.Def.Effect == "damage" || c.Def.Effect == "shield_break"):
-			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, c.Def.EffectValue, true)})
-		case c.Def.Type == "spell" && c.Def.Effect == "aoe_damage":
+		case c.Def.Type == "spell" && (eff == "damage" || eff == "shield_break"):
+			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, val, true)})
+		case c.Def.Type == "spell" && eff == "aoe_damage":
 			// In PvP, dealAoEDamageLocked hits opponent heroes directly bypassing taunts.
-			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, c.Def.EffectValue, true), bypass: true})
+			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, val, true), bypass: true})
 		case c.Def.Type == "minion" && c.Def.Rush && len(ai.Board) < MaxBoardMinions:
 			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, c.Attack, false)})
-		case c.Def.Type == "minion" && c.Def.Effect == "battlecry_damage" && len(ai.Board) < MaxBoardMinions:
-			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, c.Def.EffectValue, true)})
+		case c.Def.Type == "minion" && eff == "battlecry_damage" && len(ai.Board) < MaxBoardMinions:
+			bursts = append(bursts, burst{cost: c.Def.Cost, dmg: r.computeDamageModsLocked(ai, val, true)})
 		}
 	}
 	if !ai.HeroPowerUsed {

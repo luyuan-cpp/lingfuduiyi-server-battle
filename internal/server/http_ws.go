@@ -171,6 +171,10 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if strings.TrimSpace(req.RoomID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "room_id required"})
+		return
+	}
 	eng, err := sim.NewBattleRoom(req, time.Now().UnixNano())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
@@ -182,10 +186,15 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		lastActive: time.Now(),
 	}
 	s.mu.Lock()
+	if _, exists := s.rooms[req.RoomID]; exists {
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "room_id already exists"})
+		return
+	}
 	s.rooms[req.RoomID] = mr
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "room_id": req.RoomID, "mode": eng.Mode, "player_count": len(req.Players), "combat_bonus": 0,
+		"ok": true, "room_id": req.RoomID, "mode": eng.Mode, "player_count": len(req.Players), "seed": eng.Seed, "combat_bonus": 0,
 	})
 }
 
@@ -238,6 +247,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Reader loop
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(120 * time.Second))
 		_, payload, err := conn.ReadMessage()
 		if err != nil {
 			break
@@ -379,7 +389,8 @@ func (s *Server) reapLoop() {
 			for id, mr := range s.rooms {
 				mr.mu.Lock()
 				staleFinished := !mr.finishedAt.IsZero() && now.Sub(mr.finishedAt) > 2*time.Minute
-				staleIdle := len(mr.sessions) == 0 && now.Sub(mr.lastActive) > s.cfg.RoomIdleTTL
+				staleIdle := (len(mr.sessions) == 0 && now.Sub(mr.lastActive) > s.cfg.RoomIdleTTL) ||
+					now.Sub(mr.lastActive) > 2*s.cfg.RoomIdleTTL
 				if staleFinished || staleIdle {
 					for _, sess := range mr.sessions {
 						sess.close()

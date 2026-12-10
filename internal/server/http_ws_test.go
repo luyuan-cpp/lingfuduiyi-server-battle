@@ -16,6 +16,13 @@ import (
 	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/ws"
 )
 
+func signedRoomReq(baseURL, secret string, rawBody []byte) *http.Request {
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/internal/rooms", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-LF-Signature", signBytes(secret, rawBody))
+	return req
+}
+
 func TestWSAuthReconnectAndSignedSettlementCallback(t *testing.T) {
 	secret := "battle-test-secret-0123456789abcd"
 	var settled atomic.Int32
@@ -61,14 +68,31 @@ func TestWSAuthReconnectAndSignedSettlementCallback(t *testing.T) {
 	}
 
 	// 2. Signed room creation succeeds
-	hreq, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(reqBody))
-	hreq.Header.Set("Content-Type", "application/json")
-	hreq.Header.Set("X-LF-Signature", signBytes(secret, reqBody))
+	hreq := signedRoomReq(ts.URL, secret, reqBody)
 	respOK, err := http.DefaultClient.Do(hreq)
 	if err != nil || respOK.StatusCode != http.StatusOK {
 		t.Fatalf("signed room creation failed: err=%v status=%v", err, respOK)
 	}
 	_ = respOK.Body.Close()
+
+	// 2b. Duplicate or empty room_id MUST be rejected cleanly
+	respDup, err := http.DefaultClient.Do(signedRoomReq(ts.URL, secret, reqBody))
+	if err != nil {
+		t.Fatalf("duplicate create request failed: %v", err)
+	}
+	_ = respDup.Body.Close()
+	if respDup.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on duplicate room_id, got %d", respDup.StatusCode)
+	}
+	emptyReq, _ := json.Marshal(protocol.CreateRoomRequest{RoomID: "   ", Mode: "duel_pvp", Players: []protocol.CreateRoomPlayer{{PlayerID: "p1", Nickname: "A", HeroID: "hero-01", Faction: "f01", DeckCardIDs: sim.StarterDecks["f01"], BattleToken: "t1"}}})
+	respEmpty, err := http.DefaultClient.Do(signedRoomReq(ts.URL, secret, emptyReq))
+	if err != nil {
+		t.Fatalf("empty room_id create request failed: %v", err)
+	}
+	_ = respEmpty.Body.Close()
+	if respEmpty.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 BadRequest on empty room_id, got %d", respEmpty.StatusCode)
+	}
 
 	// 3. Connect both players via WS, test rapid reconnect on p1 (race safety), send firework, concede -> signed settle callback!
 	wsBase := strings.Replace(ts.URL, "http://", "ws://", 1)
@@ -158,9 +182,7 @@ func TestWSAsyncLLMPrefetchNonBlocking(t *testing.T) {
 			{PlayerID: "p1", Nickname: "沈青岚", HeroID: "hero-01", Faction: "f01", DeckCardIDs: sim.StarterDecks["f01"], BattleToken: "bt_llm_1"},
 		},
 	})
-	hreq, _ := http.NewRequest(http.MethodPost, ts.URL+"/internal/rooms", bytes.NewReader(reqBody))
-	hreq.Header.Set("Content-Type", "application/json")
-	hreq.Header.Set("X-LF-Signature", signBytes(secret, reqBody))
+	hreq := signedRoomReq(ts.URL, secret, reqBody)
 	resp, err := http.DefaultClient.Do(hreq)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("create room failed: err=%v resp=%v", err, resp)
