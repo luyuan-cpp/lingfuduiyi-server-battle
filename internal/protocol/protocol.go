@@ -16,6 +16,21 @@ type CreateRoomPlayer struct {
 	BattleToken string   `json:"battle_token"`
 }
 
+// CustomPVETemplate carries player-authored PVE encounter parameters validated server-side.
+type CustomPVETemplate struct {
+	TemplateID            string `json:"template_id"`
+	ShareCode             string `json:"share_code"`
+	Name                  string `json:"name"`
+	BossID                string `json:"boss_id"`
+	BossHPPct             int    `json:"boss_hp_pct"`             // bounded 60..200
+	BossAtkPct            int    `json:"boss_atk_pct"`            // bounded 70..160
+	BossPersonality       string `json:"boss_personality"`        // balanced, aggressive, defensive, control, feint
+	FeintRatePct          int    `json:"feint_rate_pct"`          // bounded 0..50
+	EnableFreeLLMAdvisor  bool   `json:"enable_free_llm_advisor"`
+	EnableSpringEasterEgg bool   `json:"enable_spring_easter_egg"`
+	CreatorNickname       string `json:"creator_nickname"`
+}
+
 type CreateRoomRequest struct {
 	RoomID            string             `json:"room_id"`
 	RoomCode          string             `json:"room_code"`
@@ -36,6 +51,7 @@ type CreateRoomRequest struct {
 	FillAIOpponent    bool               `json:"fill_ai_opponent"`
 	SettleCallbackURL string             `json:"settle_callback_url"`
 	CombatBonus       int                `json:"combat_bonus"`
+	CustomPVE         *CustomPVETemplate `json:"custom_pve,omitempty"`
 	Players           []CreateRoomPlayer `json:"players"`
 }
 
@@ -115,9 +131,10 @@ type BossView struct {
 	Shield            int                `json:"shield"`
 	BaseAtk           int                `json:"base_atk"`
 	Intent            string             `json:"intent"`
-	TelegraphKind     string             `json:"telegraph_kind"`      // "", "heavy_cleave", "boss_heal"
+	TelegraphKind     string             `json:"telegraph_kind"`      // "", "heavy_cleave", "feint_cleave", "boss_heal"
 	TelegraphTargetID string             `json:"telegraph_target_id"` // PlayerID telegraphed 1 full turn ahead
-	Exposed           bool               `json:"exposed"`             // True after successful guard parry (+25% dmg taken)
+	Exposed           bool               `json:"exposed"`             // True after successful guard parry (+25% or +35% on feint)
+	ExposedBonusPct   int                `json:"exposed_bonus_pct"`   // 0, 25, or 35
 	EscortAlive       bool               `json:"escort_alive"`        // True in escort_rescue mode while cursed healer lives
 	EscortHP          int                `json:"escort_hp"`
 	EscortMaxHP       int                `json:"escort_max_hp"`
@@ -160,6 +177,8 @@ type BattleSnapshot struct {
 	TowerFloor            int                `json:"tower_floor"`
 	TowerSigilIDs         []string           `json:"tower_sigil_ids"`
 	WeeklyAffixName       string             `json:"weekly_affix_name"`
+	CustomPVECode         string             `json:"custom_pve_code"`
+	CustomPVEName         string             `json:"custom_pve_name"`
 	TurnNumber            int                `json:"turn_number"`
 	ActivePlayerID        string             `json:"active_player_id"`
 	PlayerCount           int                `json:"player_count"`

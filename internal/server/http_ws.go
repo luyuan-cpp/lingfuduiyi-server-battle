@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,9 +21,17 @@ import (
 )
 
 type Config struct {
-	SharedSecret string
-	RoomIdleTTL  time.Duration
-	LLMAdvisor   sim.LLMAdvisor // optional async Slow-Brain; nil = pure local Fast Brain
+	SharedSecret    string
+	RoomIdleTTL     time.Duration
+	LLMAdvisor      sim.LLMAdvisor // optional async Slow-Brain; nil = pure local Fast Brain
+	MaxWSConnsPerIP int            // per-IP concurrent WS limit (default 32)
+	RateLimitRPS    float64        // HTTP/WS upgrade token bucket refill rate per IP (default 40)
+	RateLimitBurst  float64        // HTTP/WS upgrade burst capacity per IP (default 80)
+}
+
+type ipBucket struct {
+	tokens   float64
+	lastTick time.Time
 }
 
 type clientSession struct {
@@ -74,25 +83,102 @@ type managedRoom struct {
 }
 
 type Server struct {
-	cfg        Config
-	mu         sync.RWMutex
-	rooms      map[string]*managedRoom
-	httpClient *http.Client
-	stopCh     chan struct{}
+	cfg           Config
+	mu            sync.RWMutex
+	rooms         map[string]*managedRoom
+	httpClient    *http.Client
+	stopCh        chan struct{}
+	rateMu        sync.Mutex
+	ipBuckets     map[string]*ipBucket
+	wsConnsPerIP  map[string]int
 }
 
 func New(cfg Config) *Server {
 	if cfg.RoomIdleTTL <= 0 {
 		cfg.RoomIdleTTL = 15 * time.Minute
 	}
+	if cfg.MaxWSConnsPerIP <= 0 {
+		cfg.MaxWSConnsPerIP = 32
+	}
+	if cfg.RateLimitRPS <= 0 {
+		cfg.RateLimitRPS = 40
+	}
+	if cfg.RateLimitBurst <= 0 {
+		cfg.RateLimitBurst = 80
+	}
 	s := &Server{
-		cfg:        cfg,
-		rooms:      map[string]*managedRoom{},
-		httpClient: &http.Client{Timeout: 6 * time.Second},
-		stopCh:     make(chan struct{}),
+		cfg:          cfg,
+		rooms:        map[string]*managedRoom{},
+		httpClient:   &http.Client{Timeout: 6 * time.Second},
+		stopCh:       make(chan struct{}),
+		ipBuckets:    map[string]*ipBucket{},
+		wsConnsPerIP: map[string]int{},
 	}
 	go s.reapLoop()
 	return s
+}
+
+func clientIP(r *http.Request) string {
+	if xf := strings.TrimSpace(r.Header.Get("X-Real-IP")); xf != "" {
+		return xf
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *Server) allowRate(ip string) bool {
+	if ip == "" {
+		return true
+	}
+	now := time.Now()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	b := s.ipBuckets[ip]
+	if b == nil {
+		b = &ipBucket{tokens: s.cfg.RateLimitBurst, lastTick: now}
+		s.ipBuckets[ip] = b
+	}
+	elapsed := now.Sub(b.lastTick).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * s.cfg.RateLimitRPS
+		if b.tokens > s.cfg.RateLimitBurst {
+			b.tokens = s.cfg.RateLimitBurst
+		}
+		b.lastTick = now
+	}
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+func (s *Server) acquireWSConn(ip string) bool {
+	if ip == "" {
+		return true
+	}
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if s.wsConnsPerIP[ip] >= s.cfg.MaxWSConnsPerIP {
+		return false
+	}
+	s.wsConnsPerIP[ip]++
+	return true
+}
+
+func (s *Server) releaseWSConn(ip string) {
+	if ip == "" {
+		return
+	}
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if cur := s.wsConnsPerIP[ip]; cur <= 1 {
+		delete(s.wsConnsPerIP, ip)
+	} else {
+		s.wsConnsPerIP[ip] = cur - 1
+	}
 }
 
 func (s *Server) Close() {
@@ -108,7 +194,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/internal/rooms", s.handleCreateRoom)
 	mux.HandleFunc("/ws/battle", s.handleWS)
-	return withCORS(mux)
+	return withCORS(s.withRateLimit(mux))
+}
+
+func (s *Server) withRateLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			ip := clientIP(r)
+			if !s.allowRate(ip) {
+				log.Printf("AUDIT battle_rate_limited ip=%s path=%s", ip, r.URL.Path)
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "rate_limited"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withCORS(next http.Handler) http.Handler {
@@ -212,9 +312,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !mr.engine.Authenticate(playerID, token) {
+		log.Printf("AUDIT ws_auth_failed ip=%s room=%s player=%s", clientIP(r), roomID, playerID)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "invalid_battle_token"})
 		return
 	}
+	ip := clientIP(r)
+	if !s.acquireWSConn(ip) {
+		log.Printf("AUDIT ws_conn_limit_exceeded ip=%s room=%s max=%d", ip, roomID, s.cfg.MaxWSConnsPerIP)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "too_many_ws_connections"})
+		return
+	}
+	defer s.releaseWSConn(ip)
 
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {

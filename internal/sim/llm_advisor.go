@@ -46,12 +46,17 @@ type LLMAdvisor interface {
 	Advise(ctx context.Context, req AdviceRequest) (TacticalAdvice, error)
 }
 
+const MaxAdviceTTL = 18 * time.Second
+
 // BuildAdviceRequest captures a lock-free public snapshot for the current turn epoch
 // (deduplicated to at most 1 Slow-Brain request per epoch to protect free-tier RPM).
 func (r *BattleRoom) BuildAdviceRequest() (AdviceRequest, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.Phase != "battle" || r.stateEpoch == 0 || r.lastPrefetchedEpoch == r.stateEpoch {
+		return AdviceRequest{}, false
+	}
+	if r.CustomPVE != nil && !r.CustomPVE.EnableFreeLLMAdvisor {
 		return AdviceRequest{}, false
 	}
 	role := ""
@@ -106,39 +111,101 @@ func (r *BattleRoom) BuildAdviceRequest() (AdviceRequest, bool) {
 	return req, true
 }
 
-// SubmitTacticalAdvice applies an async Slow-Brain suggestion ONLY if the room
-// is still in the exact same battle turn/epoch (Stale-State Guard). Stale or
-// hallucinated fields are safely discarded without affecting Fast Brain.
+// SubmitTacticalAdvice applies an async Slow-Brain suggestion ONLY after passing
+// the Epoch, TTL (<=18s), and Live Situation-Change Interceptors (retargeting dead
+// focus seats, downgrading all_in_burst if target healed >=85%, intercepting
+// hunt_rescuer if escort is already defeated).
 func (r *BattleRoom) SubmitTacticalAdvice(adv TacticalAdvice) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.Phase != "battle" || adv.Epoch != r.stateEpoch {
 		return false
 	}
+	now := r.now()
+	ttl := adv.TTL
+	if ttl <= 0 {
+		ttl = MaxAdviceTTL
+	}
+	if !adv.IssuedAt.IsZero() && now.Sub(adv.IssuedAt) > ttl {
+		return false
+	}
+	clean, ok := r.validateAndInterceptAdviceLocked(adv, now)
+	if !ok {
+		return false
+	}
+	r.pendingAdvice = &clean
+	return true
+}
+
+func (r *BattleRoom) validateAndInterceptAdviceLocked(adv TacticalAdvice, now time.Time) (TacticalAdvice, bool) {
+	ttl := adv.TTL
+	if ttl <= 0 {
+		ttl = MaxAdviceTTL
+	}
+	if !adv.IssuedAt.IsZero() && now.Sub(adv.IssuedAt) > ttl {
+		return TacticalAdvice{}, false
+	}
 	clean := TacticalAdvice{
 		Epoch:      adv.Epoch,
 		TurnNumber: adv.TurnNumber,
+		IssuedAt:   adv.IssuedAt,
+		TTL:        ttl,
+		IntentTag:  strings.ToLower(strings.TrimSpace(adv.IntentTag)),
 		Source:     adv.Source,
 	}
 	b := strings.ToLower(strings.TrimSpace(adv.Bias))
 	if isValidAIBias(b) {
 		clean.Bias = b
 	}
+
+	// Situation-Change Interceptor 1: dead/missing focus target -> retarget highest-threat alive human.
+	var focused *PlayerState
 	focus := strings.TrimSpace(adv.FocusPlayerID)
 	if focus != "" {
 		for _, p := range r.Players {
 			if p.Alive && !p.IsAI && p.PlayerID == focus {
+				focused = p
 				clean.FocusPlayerID = focus
 				break
 			}
 		}
+		if focused == nil {
+			var best *PlayerState
+			for _, p := range r.Players {
+				if p.Alive && !p.IsAI {
+					if best == nil || p.DamageDealt > best.DamageDealt || (p.DamageDealt == best.DamageDealt && p.HP < best.HP) {
+						best = p
+					}
+				}
+			}
+			if best != nil {
+				focused = best
+				clean.FocusPlayerID = best.PlayerID
+			}
+		}
 	}
+
+	// Situation-Change Interceptor 2: hunt_rescuer is invalid once escort/rescuer is gone.
+	if clean.IntentTag == "hunt_rescuer" && (r.Boss == nil || !r.Boss.EscortAlive) {
+		clean.IntentTag = "intercepted_escort_gone"
+		if clean.Bias == "aggressive" || clean.Bias == "" {
+			clean.Bias = "tempo"
+		}
+	}
+
+	// Situation-Change Interceptor 3: all_in_burst / aggressive on a healed-up target (>=85% HP) downgrades to tempo.
+	if focused != nil && focused.MaxHP > 0 && focused.HP*100 >= focused.MaxHP*85 {
+		if clean.IntentTag == "all_in_burst" || clean.Bias == "aggressive" {
+			clean.IntentTag = "intercepted_target_healed"
+			clean.Bias = "tempo"
+		}
+	}
+
 	clean.Banter = sanitizeBanter(adv.Banter)
 	if clean.Bias == "" && clean.FocusPlayerID == "" && clean.Banter == "" {
-		return false
+		return TacticalAdvice{}, false
 	}
-	r.pendingAdvice = &clean
-	return true
+	return clean, true
 }
 
 func sanitizeBanter(raw string) string {
@@ -265,26 +332,52 @@ func (a *OpenAICompatAdvisor) Advise(ctx context.Context, req AdviceRequest) (Ta
 	}
 	parsed.Epoch = req.Epoch
 	parsed.TurnNumber = req.TurnNumber
+	parsed.IssuedAt = time.Now()
+	parsed.TTL = MaxAdviceTTL
 	parsed.Source = "llm"
 	return parsed, nil
 }
 
+// stripLLMWrapper removes <think>...</think> reasoning blocks and markdown code fences.
+func stripLLMWrapper(content string) string {
+	s := content
+	for {
+		lo := strings.Index(strings.ToLower(s), "<think>")
+		if lo < 0 {
+			break
+		}
+		hi := strings.Index(strings.ToLower(s[lo:]), "</think>")
+		if hi < 0 {
+			s = s[:lo]
+			break
+		}
+		s = s[:lo] + s[lo+hi+len("</think>"):]
+	}
+	s = strings.ReplaceAll(s, "```json", "")
+	s = strings.ReplaceAll(s, "```JSON", "")
+	s = strings.ReplaceAll(s, "```", "")
+	return strings.TrimSpace(s)
+}
+
 func parseLLMDirectiveJSON(content string) (TacticalAdvice, error) {
-	start := strings.IndexByte(content, '{')
-	end := strings.LastIndexByte(content, '}')
+	cleaned := stripLLMWrapper(content)
+	start := strings.IndexByte(cleaned, '{')
+	end := strings.LastIndexByte(cleaned, '}')
 	if start < 0 || end <= start {
 		return TacticalAdvice{}, errors.New("llm reply missing json object")
 	}
 	var out struct {
 		Bias          string `json:"bias"`
+		IntentTag     string `json:"intent_tag"`
 		FocusPlayerID string `json:"focus_player_id"`
 		Banter        string `json:"banter"`
 	}
-	if err := json.Unmarshal([]byte(content[start:end+1]), &out); err != nil {
+	if err := json.Unmarshal([]byte(cleaned[start:end+1]), &out); err != nil {
 		return TacticalAdvice{}, err
 	}
 	return TacticalAdvice{
 		Bias:          out.Bias,
+		IntentTag:     out.IntentTag,
 		FocusPlayerID: out.FocusPlayerID,
 		Banter:        out.Banter,
 	}, nil

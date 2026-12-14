@@ -30,7 +30,15 @@ func main() {
 	}
 
 	var llmAdvisor sim.LLMAdvisor
-	if llmEndpoint := strings.TrimSpace(os.Getenv("LF_LLM_ENDPOINT")); llmEndpoint != "" {
+	if providersFile := strings.TrimSpace(os.Getenv("LF_LLM_PROVIDERS_FILE")); providersFile != "" {
+		router, err := sim.NewMultiProviderFreeLLMAdvisor(providersFile, nil)
+		if err != nil {
+			log.Printf("lf-battle free-llm registry warning (%s): %v (fallback=fast-brain)", providersFile, err)
+		} else {
+			llmAdvisor = router
+			log.Printf("lf-battle multi-provider free LLM advisor enabled (registry=%s, hot-reload=mtime, fallback=fast-brain)", providersFile)
+		}
+	} else if llmEndpoint := strings.TrimSpace(os.Getenv("LF_LLM_ENDPOINT")); llmEndpoint != "" {
 		timeoutMs, _ := strconv.Atoi(envOr("LF_LLM_TIMEOUT_MS", "900"))
 		llmModel := envOr("LF_LLM_MODEL", "qwen2.5:3b")
 		llmAdvisor = sim.NewOpenAICompatAdvisor(sim.OpenAICompatConfig{
@@ -40,9 +48,19 @@ func main() {
 			Timeout:  time.Duration(timeoutMs) * time.Millisecond,
 		})
 		log.Printf("lf-battle async slow-brain LLM advisor enabled (model=%s, timeout=%dms, fallback=fast-brain)", llmModel, timeoutMs)
+	} else if _, err := os.Stat("config/free_llm_providers.json"); err == nil {
+		if router, err := sim.NewMultiProviderFreeLLMAdvisor("config/free_llm_providers.json", nil); err == nil {
+			llmAdvisor = router
+			log.Printf("lf-battle multi-provider free LLM registry loaded from config/free_llm_providers.json (zero-key safe fallback=fast-brain)")
+		}
 	}
 
-	bSrv := server.New(server.Config{SharedSecret: secret, LLMAdvisor: llmAdvisor})
+	maxWSPerIP, _ := strconv.Atoi(envOr("LF_MAX_WS_CONNS_PER_IP", "32"))
+	bSrv := server.New(server.Config{
+		SharedSecret:    secret,
+		LLMAdvisor:      llmAdvisor,
+		MaxWSConnsPerIP: maxWSPerIP,
+	})
 	addr := envOr("LF_BATTLE_ADDR", ":19400")
 	httpSrv := &http.Server{
 		Addr:              addr,

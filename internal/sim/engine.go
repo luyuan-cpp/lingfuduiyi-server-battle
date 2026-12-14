@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/protocol"
 )
@@ -96,6 +98,7 @@ type BossState struct {
 	TelegraphKind      string
 	TelegraphTargetID  string
 	Exposed            bool
+	ExposedBonusPct    int
 	HealSuppressed     bool
 	EscortAlive        bool
 	EscortHP           int
@@ -121,6 +124,7 @@ type BattleRoom struct {
 	BannedCardIDs         []string
 	WeeklyAffixID         string
 	WeeklyAffixName       string
+	CustomPVE             *protocol.CustomPVETemplate
 	SharedBoardTheme      string
 	SharedFXSkin          string
 	TriggeredFinisherID   string
@@ -152,6 +156,46 @@ type BattleRoom struct {
 	stateEpoch            uint64
 	lastPrefetchedEpoch   uint64
 	pendingAdvice         *TacticalAdvice
+	nowFn                 func() time.Time
+}
+
+func (r *BattleRoom) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func sanitizeCustomPVE(in *protocol.CustomPVETemplate) *protocol.CustomPVETemplate {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if cp.BossHPPct < 60 {
+		cp.BossHPPct = 60
+	}
+	if cp.BossHPPct > 200 {
+		cp.BossHPPct = 200
+	}
+	if cp.BossAtkPct < 70 {
+		cp.BossAtkPct = 70
+	}
+	if cp.BossAtkPct > 160 {
+		cp.BossAtkPct = 160
+	}
+	if cp.FeintRatePct < 0 {
+		cp.FeintRatePct = 0
+	}
+	if cp.FeintRatePct > 50 {
+		cp.FeintRatePct = 50
+	}
+	switch strings.ToLower(strings.TrimSpace(cp.BossPersonality)) {
+	case "balanced", "aggressive", "defensive", "control", "feint":
+		cp.BossPersonality = strings.ToLower(strings.TrimSpace(cp.BossPersonality))
+	default:
+		cp.BossPersonality = "balanced"
+	}
+	return &cp
 }
 
 func isValidSeal(id string) bool {
@@ -220,6 +264,7 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		BannedCardIDs:     []string{},
 		WeeklyAffixID:     req.WeeklyAffixID,
 		WeeklyAffixName:   req.WeeklyAffixName,
+		CustomPVE:         sanitizeCustomPVE(req.CustomPVE),
 		SharedBoardTheme:  req.SharedBoardTheme,
 		SharedFXSkin:      req.SharedFXSkin,
 		TowerFloor:        req.TowerFloor,
@@ -307,6 +352,24 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 				scaledAtk++
 			}
 			scaledShield = floor
+		}
+		if r.CustomPVE != nil {
+			if customBoss, exists := BossByID[r.CustomPVE.BossID]; exists {
+				bDef = customBoss
+				scaledHP = bDef.BaseHP + (nHumans-1)*bDef.HPPerExtraPlayer
+				scaledAtk = bDef.BaseAtk
+			}
+			scaledHP = (scaledHP * r.CustomPVE.BossHPPct) / 100
+			if scaledHP < 12 {
+				scaledHP = 12
+			}
+			scaledAtk = (scaledAtk * r.CustomPVE.BossAtkPct) / 100
+			if scaledAtk < 1 {
+				scaledAtk = 1
+			}
+			if r.CustomPVE.EnableSpringEasterEgg {
+				r.LastCelebrationBanner = fmt.Sprintf("新春工坊彩蛋「%s」：金元宝福灯高照（0战斗数值）", r.CustomPVE.Name)
+			}
 		}
 		r.Boss = &BossState{
 			Def:     bDef,
@@ -634,6 +697,7 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 			TelegraphKind:     r.Boss.TelegraphKind,
 			TelegraphTargetID: r.Boss.TelegraphTargetID,
 			Exposed:           r.Boss.Exposed,
+			ExposedBonusPct:   r.Boss.ExposedBonusPct,
 			EscortAlive:       r.Boss.EscortAlive,
 			EscortHP:          r.Boss.EscortHP,
 			EscortMaxHP:       r.Boss.EscortMaxHP,
@@ -656,6 +720,12 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 	if aiSteps == nil {
 		aiSteps = []protocol.AITurnStepView{}
 	}
+	customCode := ""
+	customName := ""
+	if r.CustomPVE != nil {
+		customCode = r.CustomPVE.ShareCode
+		customName = r.CustomPVE.Name
+	}
 	return protocol.BattleSnapshot{
 		Type:                  "state_snapshot",
 		RoomID:                r.RoomID,
@@ -676,6 +746,8 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 		TowerFloor:            r.TowerFloor,
 		TowerSigilIDs:         sigils,
 		WeeklyAffixName:       r.WeeklyAffixName,
+		CustomPVECode:         customCode,
+		CustomPVEName:         customName,
 		TurnNumber:            r.TurnNumber,
 		ActivePlayerID:        activeID,
 		PlayerCount:           r.humanCountLocked(),
@@ -1056,7 +1128,11 @@ func (r *BattleRoom) computeDamageModsLocked(src *PlayerState, raw int, isSpell 
 	}
 	if r.Boss != nil {
 		if r.Boss.Exposed {
-			dmg = (dmg * 125) / 100
+			bonusPct := r.Boss.ExposedBonusPct
+			if bonusPct <= 0 {
+				bonusPct = 25
+			}
+			dmg = (dmg * (100 + bonusPct)) / 100
 		}
 		if src.SealID == "seal_pierce" && (r.Boss.Shield > 0 || r.Boss.Exposed) {
 			dmg += 2
@@ -1598,22 +1674,30 @@ func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 			r.LastEvent = fmt.Sprintf("%s 结束了本回合，等待队友行动。", ps.Nickname)
 			return
 		}
-		// Resolve telegraphed Boss action (heavy_cleave parry triggers Exposed!)
+		// Resolve telegraphed Boss action (heavy_cleave / feint_cleave parry triggers Exposed!)
 		parryNote := ""
 		r.Boss.Exposed = false
+		r.Boss.ExposedBonusPct = 0
 		r.Boss.LastTelegraphKind = r.Boss.TelegraphKind
 		if r.Boss.HP > 0 {
-			if r.Boss.TelegraphKind == "heavy_cleave" && r.Boss.TelegraphTargetID != "" {
+			if (r.Boss.TelegraphKind == "heavy_cleave" || r.Boss.TelegraphKind == "feint_cleave") && r.Boss.TelegraphTargetID != "" {
 				r.Boss.ConsecutiveCleaves++
 				r.Boss.LastHealSuppressed = false
+				isFeint := r.Boss.TelegraphKind == "feint_cleave"
 				tgt := r.findPlayerLocked(r.Boss.TelegraphTargetID)
 				if tgt != nil && tgt.Alive {
 					cleaveDmg := r.Boss.BaseAtk * 2
 					if tgt.GuardActive {
 						cleaveDmg = cleaveDmg / 2
 						r.Boss.Exposed = true
+						r.Boss.ExposedBonusPct = 25
+						if isFeint {
+							r.Boss.ExposedBonusPct = 35
+							parryNote = fmt.Sprintf("「%s」识破虚晃突进并化劲反制，首领进入大破绽(+35%%暴击易伤)！", tgt.Nickname)
+						} else {
+							parryNote = fmt.Sprintf("「%s」化劲成功化解重劈，首领露出破绽(+25%%易伤)！", tgt.Nickname)
+						}
 						r.Boss.LastParriedByID = tgt.PlayerID
-						parryNote = fmt.Sprintf("「%s」化劲成功化解重劈，首领露出破绽(+25%%易伤)！", tgt.Nickname)
 					} else {
 						r.Boss.LastParriedByID = ""
 					}

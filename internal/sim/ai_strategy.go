@@ -6,21 +6,25 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/luyuan-cpp/lingfuduiyi-server-battle/internal/protocol"
 )
 
 // TacticalAdvice is an optional macro directive produced asynchronously by an
 // external Slow-Brain (e.g. free local/cloud LLM) during the human turn.
-// Fast Brain validates its epoch/turn before consuming so stale responses after
-// battlefield transitions are strictly discarded.
+// Fast Brain validates its epoch/turn, TTL (<=18s), and live battlefield state
+// before consuming so stale responses after battlefield transitions are discarded.
 type TacticalAdvice struct {
 	Epoch         uint64
 	TurnNumber    int
+	IssuedAt      time.Time
+	TTL           time.Duration
 	Bias          string // "aggressive", "tempo", "defensive", "control"
+	IntentTag     string // "", "all_in_burst", "hunt_rescuer"
 	FocusPlayerID string // optional alive target hint
 	Banter        string // optional concise Daoist in-character line
-	Source        string // e.g. "llm"
+	Source        string // e.g. "llm:groq/llama-3.3-70b-versatile"
 }
 
 type aiWeights struct {
@@ -147,12 +151,16 @@ func (r *BattleRoom) consumeFreshAdviceLocked() *TacticalAdvice {
 	if r.pendingAdvice == nil {
 		return nil
 	}
-	adv := r.pendingAdvice
+	adv := *r.pendingAdvice
 	r.pendingAdvice = nil
 	if adv.Epoch != r.stateEpoch {
 		return nil
 	}
-	return adv
+	clean, ok := r.validateAndInterceptAdviceLocked(adv, r.now())
+	if !ok {
+		return nil
+	}
+	return &clean
 }
 
 // runAITurnLocked executes the local Fast-Brain Utility AI for sparring/duel AI seats.
@@ -958,6 +966,26 @@ func (r *BattleRoom) chooseBossTelegraphLocked() {
 		cleaveScore += 1.0 // 星坛掌教 pressures synergy turns
 	}
 
+	// Apply custom PVE personality bias when active
+	feintRatePct := 0
+	if r.CustomPVE != nil {
+		feintRatePct = r.CustomPVE.FeintRatePct
+		switch r.CustomPVE.BossPersonality {
+		case "aggressive":
+			cleaveScore += 1.5
+		case "defensive":
+			healScore += 1.5
+		case "control":
+			healScore += 0.9
+			cleaveScore += 0.4
+		case "feint":
+			cleaveScore += 1.1
+			if feintRatePct < 30 {
+				feintRatePct = 30
+			}
+		}
+	}
+
 	// Apply optional fresh Slow-Brain macro bias
 	focusHint := ""
 	banter := ""
@@ -980,14 +1008,22 @@ func (r *BattleRoom) chooseBossTelegraphLocked() {
 
 	if cleaveScore >= healScore {
 		target, reason := r.pickBossCleaveTargetLocked(alive, arch, focusHint)
-		r.Boss.TelegraphKind = "heavy_cleave"
-		r.Boss.TelegraphTargetID = target.PlayerID
+		isFeint := feintRatePct > 0 && r.rng != nil && r.rng.Intn(100) < feintRatePct
 		suffix := ""
 		if banter != "" {
 			suffix = " " + banter
 		}
-		r.Boss.Intent = fmt.Sprintf("「%s」%s，下回合重劈点名「%s」（%d伤，化劲守势可减半并触发破绽！）%s",
-			r.Boss.Def.Name, reason, target.Nickname, r.Boss.BaseAtk*2, suffix)
+		if isFeint {
+			r.Boss.TelegraphKind = "feint_cleave"
+			r.Boss.TelegraphTargetID = target.PlayerID
+			r.Boss.Intent = fmt.Sprintf("「%s」虚晃突进点名「%s」（%d伤，识破化劲反制可触发 +35%% 暴击破绽！）%s",
+				r.Boss.Def.Name, target.Nickname, r.Boss.BaseAtk*2, suffix)
+		} else {
+			r.Boss.TelegraphKind = "heavy_cleave"
+			r.Boss.TelegraphTargetID = target.PlayerID
+			r.Boss.Intent = fmt.Sprintf("「%s」%s，下回合重劈点名「%s」（%d伤，化劲守势可减半并触发破绽！）%s",
+				r.Boss.Def.Name, reason, target.Nickname, r.Boss.BaseAtk*2, suffix)
+		}
 	} else {
 		r.Boss.TelegraphKind = "boss_heal"
 		r.Boss.TelegraphTargetID = ""
