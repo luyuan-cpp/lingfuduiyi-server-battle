@@ -295,6 +295,7 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		} else if idx > 0 {
 			opening = 4
 			giveCoin = true
+			ps.Armor += 3 // 后手护气补偿，收窄先/后手胜率差至 <= 10%
 		}
 		for i := 0; i < opening; i++ {
 			r.drawOneLocked(ps)
