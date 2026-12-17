@@ -345,7 +345,7 @@ func (r *BattleRoom) runAITurnLocked(ai *PlayerState) {
 	})
 	r.LastAITurnSteps = aiSteps
 
-	if r.Phase != "finished" {
+	if r.Phase != "finished" && r.Mode != "blitz_sync" {
 		summary := buildAITurnSummary(ai, playedNames, usedPower, usedGuard, attacksDone, banterLine)
 		r.advanceSeatTurnLocked()
 		if summary != "" {

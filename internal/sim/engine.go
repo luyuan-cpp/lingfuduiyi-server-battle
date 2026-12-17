@@ -28,6 +28,7 @@ type CardInstance struct {
 	Health     int
 	MaxHealth  int
 	Durability int
+	Refined    bool
 	CanAttack  bool
 }
 
@@ -44,6 +45,7 @@ func (c *CardInstance) toView() protocol.CardInstanceView {
 		Durability: c.Durability,
 		Taunt:      c.Def.Taunt,
 		Rush:       c.Def.Rush,
+		Refined:    c.Refined,
 		CanAttack:  c.CanAttack,
 		Effect:     c.Def.Effect,
 		ArtPath:    c.Def.ArtPath,
@@ -56,6 +58,9 @@ type PlayerState struct {
 	PlayerID        string
 	Nickname        string
 	Hero            HeroDef
+	Team            string // "", "A", "B"
+	Role            string // "", "landlord", "challenger"
+	VowDoubled      bool
 	BattleToken     string
 	SealID          string
 	FormationID     string
@@ -134,6 +139,15 @@ type BattleRoom struct {
 	TowerRunID            int
 	TowerWeekBucket       int
 	TowerSigilIDs         []string
+	RefinedCardIDs        map[string]bool
+	DraftRunID            int
+	GhostOpponentName     string
+	GhostWinTier          int
+	VowMultiplier         int
+	MaxTurns              int
+	PuzzleID              string
+	PuzzleTitle           string
+	PuzzleHint            string
 	LastSpellEffect       string
 	LastSpellValue        int
 	SettleCallback        string
@@ -271,6 +285,9 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		TowerRunID:        req.TowerRunID,
 		TowerWeekBucket:   req.TowerWeekBucket,
 		TowerSigilIDs:     append([]string(nil), req.TowerSigilIDs...),
+		RefinedCardIDs:    make(map[string]bool, len(req.RefinedCardIDs)),
+		DraftRunID:        req.DraftRunID,
+		VowMultiplier:     1,
 		SettleCallback:    req.SettleCallbackURL,
 		TurnNumber:        1,
 		AdventureRerolls:  1,
@@ -278,8 +295,17 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		Seed:              seed,
 		rng:               rand.New(rand.NewSource(seed)),
 	}
+	for _, rid := range req.RefinedCardIDs {
+		r.RefinedCardIDs[rid] = true
+	}
 	if mode == "stance_shift" {
 		r.CurrentStance = "minion_stance"
+	}
+
+	// Mode 6: Deterministic zero-stamina Puzzle Lab (skips prep & mulligan straight to battle!)
+	if mode == "puzzle_lab" {
+		r.initPuzzleLabLocked(req)
+		return r, nil
 	}
 
 	for idx, cp := range req.Players {
@@ -289,13 +315,44 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		}
 		opening := 3
 		giveCoin := false
-		if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" || mode == "wuxing_tower" {
+		if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" || mode == "wuxing_tower" || mode == "blitz_sync" {
 			opening = 4
 			giveCoin = true
+		} else if mode == "landlord_1v2" {
+			if idx == 0 {
+				ps.Team = "A"
+				ps.Role = "landlord"
+				ps.MaxHP = 45
+				ps.HP = 45
+				ps.Armor += 5
+				opening = 5
+				giveCoin = true
+			} else {
+				ps.Team = "B"
+				ps.Role = "challenger"
+				opening = 4
+				giveCoin = true
+			}
+		} else if mode == "duo_2v2" {
+			if cp.Team == "A" || cp.Team == "B" {
+				ps.Team = cp.Team
+			} else if idx < 2 {
+				ps.Team = "A"
+			} else {
+				ps.Team = "B"
+			}
+			if idx > 0 {
+				opening = 4
+				giveCoin = true
+			}
 		} else if idx > 0 {
 			opening = 4
 			giveCoin = true
 			ps.Armor += 3 // 后手护气补偿，收窄先/后手胜率差至 <= 10%
+		}
+		if mode == "blitz_sync" {
+			ps.MaxHP = 20
+			ps.HP = 20
 		}
 		for i := 0; i < opening; i++ {
 			r.drawOneLocked(ps)
@@ -306,7 +363,16 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		r.Players = append(r.Players, ps)
 	}
 
-	if (mode == "duel_pvp" || mode == "stance_shift") && len(r.Players) == 1 && req.FillAIOpponent {
+	if mode == "blitz_sync" {
+		r.MaxTurns = 6
+		r.VowMultiplier = 1
+	}
+
+	if (mode == "draft_ghost" || mode == "async_ghost") && len(r.Players) == 1 {
+		r.spawnGhostOpponentLocked(req.GhostOpponent)
+	}
+
+	if (mode == "duel_pvp" || mode == "stance_shift" || mode == "blitz_sync") && len(r.Players) == 1 && req.FillAIOpponent {
 		prof := pickSparringProfile(r.rng)
 		r.aiPersona = prof.Persona
 		ai := r.initPlayerState(protocol.CreateRoomPlayer{
@@ -318,6 +384,10 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 			FormationID: prof.FormationID,
 			DeckCardIDs: prof.DeckIDs,
 		}, true)
+		if mode == "blitz_sync" {
+			ai.MaxHP = 20
+			ai.HP = 20
+		}
 		ai.PrepLocked = true
 		ai.MulliganDone = true
 		for i := 0; i < 4; i++ {
@@ -325,6 +395,71 @@ func NewBattleRoom(req protocol.CreateRoomRequest, seed int64) (*BattleRoom, err
 		}
 		r.addCardToHandLocked(ai, "system-compensation-01")
 		r.Players = append(r.Players, ai)
+	}
+
+	if mode == "landlord_1v2" && len(r.Players) < 3 {
+		for len(r.Players) < 3 {
+			prof := pickSparringProfile(r.rng)
+			idx := len(r.Players)
+			ai := r.initPlayerState(protocol.CreateRoomPlayer{
+				PlayerID:    fmt.Sprintf("ai_challenger_%d", idx),
+				Nickname:    fmt.Sprintf("联手小道友%d·%s", idx, prof.Nickname),
+				HeroID:      prof.HeroID,
+				Faction:     prof.Faction,
+				Team:        "B",
+				Role:        "challenger",
+				SealID:      prof.SealID,
+				FormationID: prof.FormationID,
+				DeckCardIDs: prof.DeckIDs,
+			}, true)
+			ai.Team = "B"
+			ai.Role = "challenger"
+			ai.PrepLocked = true
+			ai.MulliganDone = true
+			for i := 0; i < 4; i++ {
+				r.drawOneLocked(ai)
+			}
+			r.addCardToHandLocked(ai, "system-compensation-01")
+			r.Players = append(r.Players, ai)
+		}
+	}
+
+	if mode == "duo_2v2" && len(r.Players) < 4 {
+		countTeam := func(team string) int {
+			c := 0
+			for _, p := range r.Players {
+				if p.Team == team {
+					c++
+				}
+			}
+			return c
+		}
+		for len(r.Players) < 4 {
+			team := "B"
+			if countTeam("A") < 2 {
+				team = "A"
+			}
+			prof := pickSparringProfile(r.rng)
+			idx := len(r.Players)
+			ai := r.initPlayerState(protocol.CreateRoomPlayer{
+				PlayerID:    fmt.Sprintf("ai_duo_%s_%d", team, idx),
+				Nickname:    fmt.Sprintf("双排道友[%s队]·%s", team, prof.Nickname),
+				HeroID:      prof.HeroID,
+				Faction:     prof.Faction,
+				Team:        team,
+				SealID:      prof.SealID,
+				FormationID: prof.FormationID,
+				DeckCardIDs: prof.DeckIDs,
+			}, true)
+			ai.Team = team
+			ai.PrepLocked = true
+			ai.MulliganDone = true
+			for i := 0; i < 4; i++ {
+				r.drawOneLocked(ai)
+			}
+			r.addCardToHandLocked(ai, "system-compensation-01")
+			r.Players = append(r.Players, ai)
+		}
 	}
 
 	if mode == "coop_raid" || mode == "tutorial" || mode == "escort_rescue" || mode == "wuxing_tower" {
@@ -501,6 +636,23 @@ func (r *BattleRoom) setBossTelegraphLocked() {
 
 func (r *BattleRoom) newInstLocked(def CardDef) *CardInstance {
 	r.nextInstSeq++
+	refined := r.Mode == "wuxing_tower" && r.RefinedCardIDs[def.ID]
+	if refined {
+		if def.Cost > 0 {
+			def.Cost--
+		}
+		if def.Type == "minion" {
+			def.Attack++
+			def.Health++
+		} else if def.Type == "relic" {
+			def.Attack++
+		} else if def.Type == "spell" && def.EffectValue > 0 {
+			def.EffectValue++
+		}
+		if !strings.HasPrefix(def.Name, "精炼·") {
+			def.Name = "精炼·" + def.Name
+		}
+	}
 	return &CardInstance{
 		InstanceID: fmt.Sprintf("ci_%d", r.nextInstSeq),
 		Def:        def,
@@ -508,6 +660,7 @@ func (r *BattleRoom) newInstLocked(def CardDef) *CardInstance {
 		Health:     def.Health,
 		MaxHealth:  def.Health,
 		Durability: def.Durability,
+		Refined:    refined,
 		CanAttack:  def.Rush,
 	}
 }
@@ -597,6 +750,8 @@ func (r *BattleRoom) buildSettlementLocked() protocol.SettlementPayload {
 		won := false
 		if r.Boss != nil {
 			won = r.WinnerTeam == "players"
+		} else if r.hasTeamModeLocked() {
+			won = r.WinnerTeam == "team_"+p.Team
 		} else {
 			won = r.WinnerTeam == p.PlayerID
 		}
@@ -616,6 +771,9 @@ func (r *BattleRoom) buildSettlementLocked() protocol.SettlementPayload {
 		TowerFloor:      r.TowerFloor,
 		TowerRunID:      r.TowerRunID,
 		TowerWeekBucket: r.TowerWeekBucket,
+		DraftRunID:      r.DraftRunID,
+		VowMultiplier:   r.VowMultiplier,
+		PuzzleID:        r.PuzzleID,
 		Players:         sp,
 	}
 }
@@ -652,6 +810,9 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 			HeroName:        p.Hero.Name,
 			HeroPowerName:   p.Hero.HeroPowerName,
 			HeroPowerUsed:   p.HeroPowerUsed,
+			Team:            p.Team,
+			Role:            p.Role,
+			VowDoubled:      p.VowDoubled,
 			SealID:          sealVisible,
 			FormationID:     p.FormationID,
 			CardFrameID:     p.CardFrameID,
@@ -749,6 +910,13 @@ func (r *BattleRoom) SnapshotFor(viewerPlayerID string) protocol.BattleSnapshot 
 		WeeklyAffixName:       r.WeeklyAffixName,
 		CustomPVECode:         customCode,
 		CustomPVEName:         customName,
+		VowMultiplier:         r.VowMultiplier,
+		MaxTurns:              r.MaxTurns,
+		GhostOpponentName:     r.GhostOpponentName,
+		GhostWinTier:          r.GhostWinTier,
+		PuzzleID:              r.PuzzleID,
+		PuzzleTitle:           r.PuzzleTitle,
+		PuzzleHint:            r.PuzzleHint,
 		TurnNumber:            r.TurnNumber,
 		ActivePlayerID:        activeID,
 		PlayerCount:           r.humanCountLocked(),
@@ -869,12 +1037,20 @@ func (r *BattleRoom) startBattleFromMulliganLocked() {
 		if !p.Alive {
 			continue
 		}
-		if r.Boss == nil && idx != r.ActiveIdx {
+		if r.Mode == "blitz_sync" {
+			m := blitzManaForTurn(1)
+			p.MaxMana = m
+			p.Mana = m
+		} else if r.Boss == nil && idx != r.ActiveIdx {
 			p.MaxMana = 0
 			p.Mana = 0
 		} else {
-			p.MaxMana = 1
-			p.Mana = 1
+			baseMana := 1
+			if p.Role == "landlord" {
+				baseMana = 2
+			}
+			p.MaxMana = baseMana
+			p.Mana = baseMana
 			if r.hasTowerSigilLocked("sigil_water_1") || r.hasTowerSigilLocked("sigil_water_3") {
 				p.Mana++
 			}
@@ -1037,7 +1213,8 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 		return false, nil
 	}
 
-	if r.Mode == "duel_pvp" || r.Mode == "arena_table" || r.Mode == "stance_shift" {
+	if r.Mode == "duel_pvp" || r.Mode == "arena_table" || r.Mode == "stance_shift" ||
+		r.Mode == "draft_ghost" || r.Mode == "async_ghost" || r.Mode == "landlord_1v2" || r.Mode == "duo_2v2" {
 		if r.Players[r.ActiveIdx].PlayerID != ps.PlayerID {
 			return false, errors.New("not your turn")
 		}
@@ -1046,6 +1223,24 @@ func (r *BattleRoom) ApplyAction(playerID string, act protocol.ClientAction) (bo
 	}
 
 	switch act.Type {
+	case "vow_double":
+		if r.Mode != "blitz_sync" {
+			return false, errors.New("vow_double is only available in blitz_sync mode")
+		}
+		if ps.VowDoubled {
+			return false, errors.New("player already vowed to double this match")
+		}
+		if r.VowMultiplier >= 4 {
+			return false, errors.New("vow multiplier already at cap (4x)")
+		}
+		ps.VowDoubled = true
+		r.VowMultiplier *= 2
+		if r.VowMultiplier > 4 {
+			r.VowMultiplier = 4
+		}
+		r.LastFXKey = "buff"
+		r.LastEvent = fmt.Sprintf("%s 发动「立誓倍筹」！本局极速对弈筹码翻倍至 x%d（0氪趣味博弈）！", ps.Nickname, r.VowMultiplier)
+		return false, nil
 	case "play_card":
 		if err := r.playCardLocked(ps, act.HandInstanceID, act.TargetID); err != nil {
 			return false, err
@@ -1270,9 +1465,9 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 			r.LastEvent = fmt.Sprintf("%s 施放「%s」造成 %d 点映法伤害。", ps.Nickname, name, dmg)
 		}
 	case "rebirth_blessing":
-		if r.Boss != nil {
+		if r.Boss != nil || ps.Team != "" {
 			for _, mate := range r.Players {
-				if mate.Alive {
+				if mate.Alive && (r.Boss != nil || r.isAlliedLocked(ps, mate)) {
 					r.healPlayerLocked(mate, val)
 					mate.Armor += 3
 				}
@@ -1307,9 +1502,9 @@ func (r *BattleRoom) resolveSpellEffectLocked(ps *PlayerState, name, eff string,
 		r.LastFXKey = factionFX
 		r.LastEvent = fmt.Sprintf("%s 施放群体法术「%s」，造成 %d 点伤害。", ps.Nickname, name, dmg)
 	case "heal_team":
-		if r.Boss != nil {
+		if r.Boss != nil || ps.Team != "" {
 			for _, mate := range r.Players {
-				if mate.Alive {
+				if mate.Alive && (r.Boss != nil || r.isAlliedLocked(ps, mate)) {
 					r.healPlayerLocked(mate, val)
 				}
 			}
@@ -1342,28 +1537,33 @@ func (r *BattleRoom) useHeroPowerLocked(ps *PlayerState, targetID string) error 
 	ps.Mana -= ps.Hero.HeroPowerCost
 	ps.HeroPowerUsed = true
 	r.LastFXKey = "hero_power"
+	landlordBonus := 0
+	if ps.Role == "landlord" {
+		landlordBonus = 1
+	}
 	switch ps.Hero.HeroPowerID {
 	case "hp_sword_slash":
-		dmg := r.computeDamageModsLocked(ps, 2, true)
+		dmg := r.computeDamageModsLocked(ps, 2+landlordBonus, true)
 		r.dealDamageToTargetLocked(ps, targetID, dmg)
 		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「剑气斩」，造成 %d 点伤害。", ps.Nickname, dmg)
 	case "hp_talisman_draw":
-		dmg := r.computeDamageModsLocked(ps, 1, true)
+		dmg := r.computeDamageModsLocked(ps, 1+landlordBonus, true)
 		r.dealDamageToTargetLocked(ps, targetID, dmg)
 		ps.Armor++
 		r.drawOneLocked(ps)
 		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「灵符引」，造成 %d 伤、+1护甲并抽1牌。", ps.Nickname, dmg)
 	default:
-		if r.Boss != nil {
+		healVal := 3 + landlordBonus
+		if r.Boss != nil || ps.Team != "" {
 			for _, mate := range r.Players {
-				if mate.Alive {
-					r.healPlayerLocked(mate, 3)
+				if mate.Alive && (r.Boss != nil || r.isAlliedLocked(ps, mate)) {
+					r.healPlayerLocked(mate, healVal)
 				}
 			}
 		} else {
-			r.healPlayerLocked(ps, 3)
+			r.healPlayerLocked(ps, healVal)
 		}
-		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「回春丹」，恢复 3 点元气。", ps.Nickname)
+		r.LastEvent = fmt.Sprintf("%s 发动英雄技能「回春丹」，恢复 %d 点元气。", ps.Nickname, healVal)
 	}
 	return nil
 }
@@ -1528,7 +1728,7 @@ func (r *BattleRoom) dealAoEDamageLocked(src *PlayerState, dmg int) {
 		return
 	}
 	for _, p := range r.Players {
-		if p.PlayerID != src.PlayerID && p.Alive {
+		if !r.isAlliedLocked(src, p) && p.Alive {
 			kept := make([]*CardInstance, 0, len(p.Board))
 			for _, m := range p.Board {
 				m.Health -= dmg
@@ -1545,8 +1745,9 @@ func (r *BattleRoom) dealAoEDamageLocked(src *PlayerState, dmg int) {
 }
 
 func (r *BattleRoom) findOpponentLocked(selfID, targetID string) *PlayerState {
+	self := r.findPlayerLocked(selfID)
 	if targetID != "" && targetID != selfID {
-		if p := r.findPlayerLocked(targetID); p != nil && p.Alive {
+		if p := r.findPlayerLocked(targetID); p != nil && p.Alive && (self == nil || !r.isAlliedLocked(self, p)) {
 			return p
 		}
 	}
@@ -1559,7 +1760,7 @@ func (r *BattleRoom) findOpponentLocked(selfID, targetID string) *PlayerState {
 	}
 	for step := 1; step < len(r.Players); step++ {
 		cand := r.Players[(selfIdx+step)%len(r.Players)]
-		if cand.Alive {
+		if cand.Alive && (self == nil || !r.isAlliedLocked(self, cand)) {
 			return cand
 		}
 	}
@@ -1663,6 +1864,19 @@ func (r *BattleRoom) handleAdventureLocked(ps *PlayerState, opt string) error {
 
 func (r *BattleRoom) endTurnLocked(ps *PlayerState) {
 	ps.TurnEnded = true
+	if r.Mode == "puzzle_lab" && r.Boss != nil {
+		if r.Boss.HP > 0 && r.MaxTurns > 0 && r.TurnNumber >= r.MaxTurns {
+			r.Phase = "finished"
+			r.WinnerTeam = "boss"
+			r.LastFXKey = "defeat"
+			r.LastEvent = fmt.Sprintf("残局「%s」限定 %d 回合已尽，破阵未成！（无限免费即刻重试）", r.PuzzleTitle, r.MaxTurns)
+			return
+		}
+	}
+	if r.Mode == "blitz_sync" {
+		r.endBlitzTurnLocked(ps)
+		return
+	}
 	if r.Boss != nil {
 		allEnded := true
 		for _, p := range r.Players {
@@ -1820,6 +2034,9 @@ func (r *BattleRoom) advanceSeatTurnLocked() {
 				cur.MaxMana++
 			}
 			cur.Mana = cur.MaxMana
+			if cur.Role == "landlord" && cur.Mana < MaxBaseMana {
+				cur.Mana++
+			}
 			if r.TurnNumber == 3 && cur.SealID == "seal_flow" {
 				cur.Mana++
 			}
@@ -1888,6 +2105,29 @@ func (r *BattleRoom) evaluateVictoryLocked() {
 			r.WinnerTeam = "boss"
 			r.LastFXKey = "defeat"
 			r.LastEvent = "全队元气耗尽，挑战暂败。"
+		}
+		return
+	}
+	if r.hasTeamModeLocked() {
+		aliveTeams := map[string]bool{}
+		lastTeam := ""
+		for _, p := range r.Players {
+			if p.Alive && p.Team != "" {
+				aliveTeams[p.Team] = true
+				lastTeam = p.Team
+			}
+		}
+		if len(aliveTeams) <= 1 {
+			finish()
+			if len(aliveTeams) == 1 {
+				r.WinnerTeam = "team_" + lastTeam
+				r.LastFXKey = "victory"
+				r.LastEvent = fmt.Sprintf("团战对弈结束！%s 队夺得本局胜果！", lastTeam)
+			} else {
+				r.WinnerTeam = "draw"
+				r.LastFXKey = "defeat"
+				r.LastEvent = "双方阵营元气同尽，握手言和。"
+			}
 		}
 		return
 	}

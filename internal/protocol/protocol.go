@@ -7,6 +7,8 @@ type CreateRoomPlayer struct {
 	Nickname    string   `json:"nickname"`
 	HeroID      string   `json:"hero_id"`
 	Faction     string   `json:"faction"`
+	Team        string   `json:"team,omitempty"` // "", "A", "B" (for landlord_1v2 / duo_2v2)
+	Role        string   `json:"role,omitempty"` // "", "landlord", "challenger"
 	SealID      string   `json:"seal_id"`
 	FormationID string   `json:"formation_id"`
 	CardFrameID string   `json:"card_frame_id"`
@@ -14,6 +16,37 @@ type CreateRoomPlayer struct {
 	TablePetID  string   `json:"table_pet_id"`
 	DeckCardIDs []string `json:"deck_card_ids"`
 	BattleToken string   `json:"battle_token"`
+}
+
+// GhostOpponentSpec carries a real-player build snapshot for async ghost mirror runs.
+type GhostOpponentSpec struct {
+	Nickname         string   `json:"nickname"`
+	SourcePlayerName string   `json:"source_player_name"`
+	HeroID           string   `json:"hero_id"`
+	Faction          string   `json:"faction"`
+	SealID           string   `json:"seal_id"`
+	FormationID      string   `json:"formation_id"`
+	DeckCardIDs      []string `json:"deck_card_ids"`
+	WinTier          int      `json:"win_tier"`
+}
+
+// PuzzleSpec carries a deterministic puzzle board setup for puzzle_lab mode.
+type PuzzleSpec struct {
+	PuzzleID           string   `json:"puzzle_id"`
+	ShareCode          string   `json:"share_code"`
+	Title              string   `json:"title"`
+	Hint               string   `json:"hint"`
+	HeroID             string   `json:"hero_id"`
+	PlayerHP           int      `json:"player_hp"`
+	PlayerArmor        int      `json:"player_armor"`
+	PlayerMana         int      `json:"player_mana"`
+	HandCardIDs        []string `json:"hand_card_ids"`
+	PlayerBoardCardIDs []string `json:"player_board_card_ids"`
+	EnemyName          string   `json:"enemy_name"`
+	EnemyHP            int      `json:"enemy_hp"`
+	EnemyShield        int      `json:"enemy_shield"`
+	EnemyBoardCardIDs  []string `json:"enemy_board_card_ids"`
+	TurnLimit          int      `json:"turn_limit"`
 }
 
 // CustomPVETemplate carries player-authored PVE encounter parameters validated server-side.
@@ -34,7 +67,7 @@ type CustomPVETemplate struct {
 type CreateRoomRequest struct {
 	RoomID            string             `json:"room_id"`
 	RoomCode          string             `json:"room_code"`
-	Mode              string             `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial, stance_shift, escort_rescue
+	Mode              string             `json:"mode"` // coop_raid, duel_pvp, arena_table, tutorial, stance_shift, escort_rescue, wuxing_tower, draft_ghost, async_ghost, landlord_1v2, duo_2v2, blitz_sync, puzzle_lab
 	BoardID           string             `json:"board_id"`
 	BossID            string             `json:"boss_id"`
 	HostFormationID   string             `json:"host_formation_id"`
@@ -44,6 +77,10 @@ type CreateRoomRequest struct {
 	TowerRunID        int                `json:"tower_run_id"`
 	TowerWeekBucket   int                `json:"tower_week_bucket"`
 	TowerSigilIDs     []string           `json:"tower_sigil_ids"`
+	RefinedCardIDs    []string           `json:"refined_card_ids,omitempty"`
+	DraftRunID        int                `json:"draft_run_id,omitempty"`
+	GhostOpponent     *GhostOpponentSpec `json:"ghost_opponent,omitempty"`
+	Puzzle            *PuzzleSpec        `json:"puzzle,omitempty"`
 	WeeklyAffixID     string             `json:"weekly_affix_id"`
 	WeeklyAffixName   string             `json:"weekly_affix_name"`
 	SharedBoardTheme  string             `json:"shared_board_theme"`
@@ -56,7 +93,7 @@ type CreateRoomRequest struct {
 }
 
 type ClientAction struct {
-	Type           string   `json:"type"` // switch_seal, switch_formation, nominate_bans, lock_prep, mulligan, play_card, attack, hero_power, defend_guard, end_turn, adventure_choice, send_firework, trigger_celebration, concede, ping
+	Type           string   `json:"type"` // switch_seal, switch_formation, nominate_bans, lock_prep, mulligan, play_card, attack, hero_power, defend_guard, vow_double, end_turn, adventure_choice, send_firework, trigger_celebration, concede, ping
 	ReplaceIndices []int    `json:"replace_indices"`
 	HandInstanceID string   `json:"hand_instance_id"`
 	AttackerID     string   `json:"attacker_id"`
@@ -80,6 +117,7 @@ type CardInstanceView struct {
 	Durability int    `json:"durability"`
 	Taunt      bool   `json:"taunt"`
 	Rush       bool   `json:"rush"`
+	Refined    bool   `json:"refined"`
 	CanAttack  bool   `json:"can_attack"`
 	Effect     string `json:"effect"`
 	ArtPath    string `json:"art_path"`
@@ -94,6 +132,9 @@ type PlayerBattleView struct {
 	HeroName        string             `json:"hero_name"`
 	HeroPowerName   string             `json:"hero_power_name"`
 	HeroPowerUsed   bool               `json:"hero_power_used"`
+	Team            string             `json:"team"`
+	Role            string             `json:"role"`
+	VowDoubled      bool               `json:"vow_doubled"`
 	SealID          string             `json:"seal_id"`
 	FormationID     string             `json:"formation_id"`
 	CardFrameID     string             `json:"card_frame_id"`
@@ -179,6 +220,13 @@ type BattleSnapshot struct {
 	WeeklyAffixName       string             `json:"weekly_affix_name"`
 	CustomPVECode         string             `json:"custom_pve_code"`
 	CustomPVEName         string             `json:"custom_pve_name"`
+	VowMultiplier         int                `json:"vow_multiplier"`
+	MaxTurns              int                `json:"max_turns"`
+	GhostOpponentName     string             `json:"ghost_opponent_name"`
+	GhostWinTier          int                `json:"ghost_win_tier"`
+	PuzzleID              string             `json:"puzzle_id"`
+	PuzzleTitle           string             `json:"puzzle_title"`
+	PuzzleHint            string             `json:"puzzle_hint"`
 	TurnNumber            int                `json:"turn_number"`
 	ActivePlayerID        string             `json:"active_player_id"`
 	PlayerCount           int                `json:"player_count"`
@@ -210,5 +258,8 @@ type SettlementPayload struct {
 	TowerFloor      int                `json:"tower_floor"`
 	TowerRunID      int                `json:"tower_run_id"`
 	TowerWeekBucket int                `json:"tower_week_bucket"`
+	DraftRunID      int                `json:"draft_run_id,omitempty"`
+	VowMultiplier   int                `json:"vow_multiplier,omitempty"`
+	PuzzleID        string             `json:"puzzle_id,omitempty"`
 	Players         []SettlementPlayer `json:"players"`
 }

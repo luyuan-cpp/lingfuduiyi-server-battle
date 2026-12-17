@@ -86,7 +86,7 @@ func (a *MultiProviderFreeLLMAdvisor) reloadLocked(force bool) error {
 		return errors.New("free llm config path is empty")
 	}
 	now := a.nowFn()
-	if !force && now.Sub(a.lastStatCheck) < 2*time.Second {
+	if !force && !now.Before(a.lastStatCheck) && now.Sub(a.lastStatCheck) < 2*time.Second {
 		return nil
 	}
 	a.lastStatCheck = now
